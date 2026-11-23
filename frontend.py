@@ -7024,6 +7024,7 @@ class JarvisApp:
                     values=(
                         job["amenity"],
                         job["area"],
+                        job.get("district", ""),
                         job["level"],
                         job["limit"],
                         f"{status_icon} {state}",
