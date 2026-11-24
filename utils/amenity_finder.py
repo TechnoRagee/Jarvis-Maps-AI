@@ -160,7 +160,9 @@ AMENITY_CATEGORIES = {
         "fountain",
     ],
     "🎡 Tourist Attractions": [
-        "zoo", "aquarium", "theme_park", "water_park", "national_park", "tourist_information",
+        "tourist_point", "tourist_attraction", "national_park", "wildlife_sanctuary",
+        "forest_area", "viewpoint", "zoo", "aquarium", "theme_park", "water_park",
+        "tourist_information",
     ],
     "🏖️ Coastal & Waterfront": [
         "beach", "lighthouse", "pier", "harbour", "marina",
@@ -2394,6 +2396,33 @@ CATEGORY_SYNONYMS = {
         "national park", "wildlife sanctuary", "nature preserve",
         "national forest", "nature reserve", "park",
     ),
+    "tourist_point": (
+        "tourist point", "tourist attraction", "tourist spot", "tourist place",
+        "tourist destination", "sightseeing", "point of interest", "scenic spot",
+        "attraction", "viewpoint", "historical landmark", "landmark",
+    ),
+    "tourist_attraction": (
+        "tourist attraction", "tourist point", "tourist spot", "tourist place",
+        "sightseeing", "point of interest", "attraction", "historical landmark",
+        "scenic spot", "landmark", "monument", "heritage",
+    ),
+    "forest_area": (
+        "forest", "forest area", "reserve forest", "reserved forest",
+        "state forest", "national forest", "wildlife sanctuary",
+        "nature reserve", "nature preserve", "jungle", "woods",
+    ),
+    "wildlife_sanctuary": (
+        "wildlife sanctuary", "sanctuary", "bird sanctuary", "animal sanctuary",
+        "nature reserve", "nature preserve", "national park", "safari park",
+    ),
+    "viewpoint": (
+        "viewpoint", "view point", "scenic point", "scenic lookout",
+        "observation deck", "lookout", "panorama", "sunset point", "sunrise point",
+    ),
+    "tourist_information": (
+        "tourist information", "visitor center", "tourist reception center",
+        "tourist center", "information center",
+    ),
     "bus_stand": ("bus station", "bus stand", "bus stop", "bus terminal"),
     "university": ("university", "college", "institute", "campus"),
     "stadium": ("stadium", "arena", "sports complex"),
@@ -2756,6 +2785,8 @@ TYPE_FAMILIES = {
     "leisure": (
         "zoo", "aquarium", "museum", "cinema", "theme park",
         "water park", "gaming zone", "stadium", "sports complex",
+        "tourist attraction", "tourist point", "viewpoint", "national park",
+        "wildlife sanctuary", "nature reserve", "forest", "reserve forest",
     ),
     "corporate": (
         "coworking", "software company", "it services", "office",
@@ -2844,6 +2875,9 @@ AMENITY_FAMILY = {
     "cinema": "leisure", "zoo": "leisure", "aquarium": "leisure",
     "theme_park": "leisure", "water_park": "leisure",
     "national_park": "leisure", "museum": "leisure", "park": "leisure",
+    "tourist_point": "leisure", "tourist_attraction": "leisure",
+    "forest_area": "leisure", "wildlife_sanctuary": "leisure",
+    "viewpoint": "leisure", "tourist_information": "leisure",
     "badminton_court": "sports", "swimming_academy": "sports",
     "yoga_center": "sports", "martial_arts_dojo": "sports",
     "turf_ground": "sports", "skating_rink": "sports",
