@@ -249,6 +249,25 @@ def init_db() -> None:
             )
         """)
 
+        # ── Tab 7: Route Distance results ────────
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS route_distance_results (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                pair_label      TEXT,
+                origin_lat      REAL,
+                origin_lng      REAL,
+                dest_lat        REAL,
+                dest_lng        REAL,
+                distance_km     REAL,
+                duration_text   TEXT,
+                duration_mins   REAL,
+                travel_mode     TEXT,
+                engine          TEXT,
+                status          TEXT,
+                timestamp       TEXT DEFAULT (datetime('now'))
+            )
+        """)
+
         # ── App settings & authentication ────────
         conn.execute("""
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -514,6 +533,53 @@ def save_validated_boundaries(records: list) -> int:
                  boundary_source, latitude, longitude, query, geojson_path,
                  kml_path, kmz_path, geotiff_path, maps_url, timestamp)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+        conn.commit()
+    return len(rows)
+
+
+def save_route_distance_results(results: list) -> int:
+    """Bulk inserts calculated Route Distance records into route_distance_results."""
+    if not results:
+        return 0
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows = []
+    for r in results:
+        status = str(r.get("status") or "").strip()
+        if not status or status in ("Pending", "Stopped"):
+            continue
+        raw = r.get("_raw") or {}
+        label = ""
+        for k in ("pair_name", "name", "label", "route", "id", "Site Name", "Name"):
+            if raw.get(k):
+                label = str(raw[k]).strip()
+                break
+        rows.append((
+            label,
+            _safe_float(r.get("origin_lat")),
+            _safe_float(r.get("origin_lng")),
+            _safe_float(r.get("dest_lat")),
+            _safe_float(r.get("dest_lng")),
+            _safe_float(r.get("distance_km")),
+            str(r.get("duration_text") or "—"),
+            _safe_float(r.get("duration_mins")),
+            str(r.get("travel_mode") or ""),
+            str(r.get("engine") or ""),
+            status,
+            now,
+        ))
+
+    if not rows:
+        return 0
+
+    with get_connection() as conn:
+        conn.executemany("""
+            INSERT INTO route_distance_results
+                (pair_label, origin_lat, origin_lng, dest_lat, dest_lng,
+                 distance_km, duration_text, duration_mins, travel_mode,
+                 engine, status, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, rows)
         conn.commit()
     return len(rows)
@@ -836,6 +902,48 @@ def count_validated_boundaries(search_term: str = None) -> int:
         return conn.execute(f"SELECT COUNT(*) FROM validated_boundaries {where}", params).fetchone()[0]
 
 
+def query_route_distances(search_term: str = None, page: int = 1, page_size: int = PAGE_SIZE) -> list:
+    conditions, params = [], []
+    if search_term and search_term.strip():
+        conditions.append(
+            "(COALESCE(pair_label, '') LIKE ? OR CAST(origin_lat AS TEXT) LIKE ? OR CAST(dest_lat AS TEXT) LIKE ? "
+            "OR COALESCE(travel_mode, '') LIKE ? OR COALESCE(engine, '') LIKE ? OR COALESCE(status, '') LIKE ?)"
+        )
+        term = f"%{search_term.strip()}%"
+        params.extend([term, term, term, term, term, term])
+
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    offset = (page - 1) * page_size
+    params.extend([page_size, offset])
+
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT id, pair_label, origin_lat, origin_lng, dest_lat, dest_lng,
+                   distance_km, duration_text, duration_mins, travel_mode,
+                   engine, status, timestamp
+            FROM route_distance_results
+            {where}
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+        """, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_route_distances(search_term: str = None) -> int:
+    conditions, params = [], []
+    if search_term and search_term.strip():
+        conditions.append(
+            "(COALESCE(pair_label, '') LIKE ? OR CAST(origin_lat AS TEXT) LIKE ? OR CAST(dest_lat AS TEXT) LIKE ? "
+            "OR COALESCE(travel_mode, '') LIKE ? OR COALESCE(engine, '') LIKE ? OR COALESCE(status, '') LIKE ?)"
+        )
+        term = f"%{search_term.strip()}%"
+        params.extend([term, term, term, term, term, term])
+
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    with get_connection() as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM route_distance_results {where}", params).fetchone()[0]
+
+
 def query_checkpoints(search_term: str = None, page: int = 1, page_size: int = PAGE_SIZE) -> list:
     conditions, params = [], []
     if search_term and search_term.strip():
@@ -939,6 +1047,27 @@ TAB_TABLE_CONFIG = {
         "widths": {"#": 40, "Area Name": 160, "Parent Area": 120, "Type": 80, "Boundary": 90, "Points": 60, "Source": 80, "Latitude": 85, "Longitude": 85, "Query": 160, "Timestamp": 120},
         "row_builder": lambda i, r: (i, r.get("area_name", ""), r.get("parent_area", "") or "-", r.get("area_type", "") or "Area", r.get("boundary_status", ""), r.get("boundary_points", 0), r.get("boundary_source", "") or "-", r.get("latitude", "") or "-", r.get("longitude", "") or "-", r.get("query", ""), r.get("timestamp", "")),
     },
+    "Route Distance": {
+        "table": "route_distance_results",
+        "id_col": "id",
+        "query_fn": query_route_distances,
+        "count_fn": count_route_distances,
+        "columns": ("#", "Label", "Origin", "Destination", "Distance (km)", "Duration", "Mins", "Mode", "Engine", "Status", "Timestamp"),
+        "widths": {"#": 40, "Label": 140, "Origin": 150, "Destination": 150, "Distance (km)": 95, "Duration": 105, "Mins": 60, "Mode": 85, "Engine": 95, "Status": 95, "Timestamp": 125},
+        "row_builder": lambda i, r: (
+            i,
+            r.get("pair_label") or "-",
+            f"{r.get('origin_lat')}, {r.get('origin_lng')}" if r.get("origin_lat") is not None else "Invalid",
+            f"{r.get('dest_lat')}, {r.get('dest_lng')}" if r.get("dest_lat") is not None else "Invalid",
+            r.get("distance_km") if r.get("distance_km") is not None else "-",
+            r.get("duration_text") or "-",
+            r.get("duration_mins") if r.get("duration_mins") is not None else "-",
+            r.get("travel_mode", ""),
+            r.get("engine", ""),
+            r.get("status", ""),
+            r.get("timestamp", ""),
+        ),
+    },
     "Harvest Checkpoints": {
         "table": "area_harvest_checkpoints",
         "id_col": "tile_id",
@@ -1020,6 +1149,7 @@ def get_db_stats() -> dict:
         "bulk_jobs": 0,
         "areas": 0,
         "validated": 0,
+        "route_distances": 0,
         "checkpoints": 0,
         "total": 0,
         "size": get_db_size(),
@@ -1039,6 +1169,7 @@ def get_db_stats() -> dict:
         stats["bulk_jobs"]   = _get_cnt("bulk_runner_jobs")
         stats["areas"]       = _get_cnt("area_explorer_results")
         stats["validated"]   = _get_cnt("validated_boundaries")
+        stats["route_distances"] = _get_cnt("route_distance_results")
         stats["checkpoints"] = _get_cnt("area_harvest_checkpoints")
         stats["total"] = (
             stats["coordinates"]
@@ -1047,6 +1178,7 @@ def get_db_stats() -> dict:
             + stats["bulk_jobs"]
             + stats["areas"]
             + stats["validated"]
+            + stats["route_distances"]
             + stats["checkpoints"]
         )
 

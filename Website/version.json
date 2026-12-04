@@ -1,14 +1,14 @@
 {
   "latest_version": "1.1.0",
   "release_name": "Jarvis Maps AI — Professional Windows Edition",
-  "release_date": "2026-10-08",
-  "download_url": "http://localhost:8080/JarvisMapsAI_Setup_v1.1.exe",
+  "release_date": "2026-12-04",
+  "download_url": "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe",
   "changelog": [
-    "Fresh zero-history database automatically generated on first launch",
-    "All POIs, boundary screenshots, GeoTIFFs, and maps route directly to user Downloads folder",
-    "Hardware-bound license security and cloud IP blacklist protection",
-    "High-speed Boundary Tracer with multi-threaded GeoTIFF line enhancement",
-    "Area Explorer with administrative hierarchical settlement discovery"
+    "New Route Distance tab with Hybrid OSRM + Google Maps routing and Driving/Two-Wheeler/Walking modes",
+    "Full History SQLite integration for Route Distance results alongside Amenities, Boundaries, and Bulk Jobs",
+    "Added tourist_point, tourist_attraction, forest_area, wildlife_sanctuary, and viewpoint amenity categories",
+    "Hardware-bound license security with offline dual-passcode & enterprise grace support",
+    "Lightweight portable Windows installer with bundled SSL certificates, pyproj, shapely, and Edge/Chrome fallback"
   ],
   "critical": false
 }

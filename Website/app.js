@@ -7,8 +7,8 @@
 const RELEASE_CONFIG = {
   version: "v1.1.0-LTS",
   filename: "JarvisMapsAI_Setup_v1.1.exe",
-  filesize: "411 MB",
-  sha256: "ef7d2b1c254bed5616b23c57aaab7b73abe50a562b4216c7ef8abe024853a878",
+  filesize: "232.7 MB",
+  sha256: "a1114c143d4fbfa936870797d9025d13a2e8ecb4cf6b362950ffc0ed788ed8a2",
   downloadUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe",
   zipFilename: "JarvisMapsAI_Windows_x64.zip",
   zipUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe"

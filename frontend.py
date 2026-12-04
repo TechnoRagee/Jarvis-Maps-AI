@@ -51,12 +51,24 @@ import playwright_pipeline
 from utils.voice_input import press_to_talk, WakeWordListener
 from utils.amenity_finder import AMENITY_CATEGORIES, ALL_AMENITIES, fetch_amenities, save_amenities_to_excel, save_amenities_to_kml, _is_valid_place_name
 from utils.bulk_runner import BulkRunner, ProgressManager, MAX_BROWSERS, load_jobs_safe, create_sample_jobs_csv
+from utils.route_distance import (
+    ENGINES as RD_ENGINES,
+    TRAVEL_MODES as RD_TRAVEL_MODES,
+    RouteDistanceRunner,
+    create_sample_route_csv,
+    export_results_to_csv as rd_export_csv,
+    export_results_to_excel as rd_export_excel,
+    load_pairs_from_file as rd_load_file,
+    parse_coord_pair as rd_parse_coord_pair,
+    parse_pasted_pairs as rd_parse_pasted,
+)
 from utils.db_handler import (
     init_db,
     save_amenity_results,
     save_boundary_result,
     save_bulk_runner_job,
     save_validated_boundaries,
+    save_route_distance_results,
     query_coordinates,
     query_amenities,
     count_coordinates,
@@ -2317,10 +2329,10 @@ class JarvisApp:
         style = ttk.Style()
         style.theme_use("default")
         style.configure("TNotebook",
-                        background=BG_DARK, borderwidth=0, tabmargins=[24, 6, 0, 0])
+                        background=BG_DARK, borderwidth=0, tabmargins=[20, 6, 0, 0])
         style.configure("TNotebook.Tab",
                         background=BG_CARD, foreground=TEXT_GRAY,
-                        font=FONT_BTN, padding=[20, 9], borderwidth=0)
+                        font=FONT_BTN, padding=[12, 9], borderwidth=0)
         style.map("TNotebook.Tab",
                   background=[("selected", BG_DARK)],
                   foreground=[("selected", TEXT_WHITE)])
@@ -2358,7 +2370,12 @@ class JarvisApp:
         self.notebook.add(tab6, text="  🛡️  Boundary Validator  ")
         self._build_validator_tab(tab6)
 
-        # Tab 7 — History
+        # Tab 7 — Route Distance
+        tab_rd = tk.Frame(self.notebook, bg=BG_DARK)
+        self.notebook.add(tab_rd, text="  🛣️  Route Distance  ")
+        self._build_route_distance_tab(tab_rd)
+
+        # Tab 8 — History
         tab7 = tk.Frame(self.notebook, bg=BG_DARK)
         self.notebook.add(tab7, text="  🗄️  History  ")
         self._build_history_tab(tab7)
@@ -8065,7 +8082,469 @@ class JarvisApp:
 
 
     # ══════════════════════════════════════════
-    #  TAB 7 — HISTORY (SQLite Database Viewer)
+    #  TAB 7 — ROUTE DISTANCE
+    # ══════════════════════════════════════════
+
+    def _build_route_distance_tab(self, parent):
+        self.rd_rows = []
+        self.rd_runner = None
+        self.rd_start_time = None
+        self.rd_done_count = 0
+        self.rd_fail_count = 0
+
+        # ── Bottom bar FIRST ──────────────────
+        rd_bar = tk.Frame(parent, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=30, pady=14)
+        rd_bar.pack(fill="x", side="bottom")
+
+        self.rd_status_label = tk.Label(rd_bar, text="⬤  Ready",
+                                        font=FONT_SUB, bg=BG_CARD, fg=TEXT_GRAY)
+        self.rd_status_label.pack(side="left")
+
+        self.rd_export_csv_btn = tk.Button(
+            rd_bar, text="📄 Export CSV", font=FONT_BTN, bg=BG_INPUT, fg=TEXT_WHITE,
+            relief="flat", cursor="hand2", padx=14, pady=8, state="disabled",
+            command=self._rd_export_csv,
+        )
+        self.rd_export_csv_btn.pack(side="right", padx=(8, 0))
+
+        self.rd_export_xlsx_btn = tk.Button(
+            rd_bar, text="💾 Export Excel", font=FONT_BTN, bg=GREEN, fg="white",
+            relief="flat", cursor="hand2", padx=16, pady=8, state="disabled",
+            command=self._rd_export_excel,
+        )
+        self.rd_export_xlsx_btn.pack(side="right", padx=(8, 0))
+
+        self.rd_clear_btn = tk.Button(
+            rd_bar, text="🗑️ Clear", font=FONT_BTN, bg=BG_INPUT, fg=TEXT_GRAY,
+            relief="flat", cursor="hand2", padx=14, pady=8,
+            command=self._rd_clear_all,
+        )
+        self.rd_clear_btn.pack(side="right", padx=(8, 0))
+
+        self.rd_stop_btn = tk.Button(
+            rd_bar, text="⏹ Stop", font=FONT_BTN, bg=RED, fg="white",
+            relief="flat", cursor="hand2", padx=16, pady=8, state="disabled",
+            command=self._rd_stop,
+        )
+        self.rd_stop_btn.pack(side="right", padx=(8, 0))
+
+        self.rd_start_btn = tk.Button(
+            rd_bar, text="▶ Calculate", font=FONT_BTN, bg=ACCENT, fg="white",
+            relief="flat", cursor="hand2", padx=22, pady=8, state="disabled",
+            command=self._rd_start,
+        )
+        self.rd_start_btn.pack(side="right")
+
+        # ── Body ──────────────────────────────
+        body = tk.Frame(parent, bg=BG_DARK)
+        body.pack(fill="both", expand=True, padx=30, pady=18)
+
+        left, right = self._split(body, 390)
+
+        # ── LEFT: Manual + Bulk + Settings ────
+        # 1. Manual Single Pair
+        manual_card = tk.Frame(left, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=10)
+        manual_card.pack(fill="x", pady=(0, 8))
+        tk.Label(manual_card, text="📍  Single Pair Input",
+                 font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w")
+
+        tk.Label(manual_card, text="Origin (lat, lng):", font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w", pady=(4, 0))
+        self.rd_origin_var = tk.StringVar()
+        tk.Entry(manual_card, textvariable=self.rd_origin_var, font=FONT_MONO,
+                 bg=BG_INPUT, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, relief="flat",
+                 highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT
+                 ).pack(fill="x", ipady=4, pady=(2, 5))
+
+        tk.Label(manual_card, text="Destination (lat, lng):", font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w")
+        self.rd_dest_var = tk.StringVar()
+        tk.Entry(manual_card, textvariable=self.rd_dest_var, font=FONT_MONO,
+                 bg=BG_INPUT, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, relief="flat",
+                 highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT
+                 ).pack(fill="x", ipady=4, pady=(2, 7))
+
+        tk.Button(manual_card, text="➕ Add Pair to Queue", font=FONT_BTN, bg=ACCENT2, fg=BG_DARK,
+                  relief="flat", cursor="hand2", padx=12, pady=5,
+                  command=self._rd_add_manual_pair).pack(fill="x")
+
+        # 2. Bulk File & Paste
+        bulk_card = tk.Frame(left, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=10)
+        bulk_card.pack(fill="x", pady=(0, 8))
+        tk.Label(bulk_card, text="📋  Bulk Import / Paste",
+                 font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w")
+        tk.Label(bulk_card, text="CSV/Excel (origin_lat, origin_lng, dest_lat, dest_lng) or paste",
+                 font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w", pady=(1, 6))
+
+        file_btns = tk.Frame(bulk_card, bg=BG_CARD)
+        file_btns.pack(fill="x", pady=(0, 6))
+        tk.Button(file_btns, text="📂 Browse CSV/Excel", font=FONT_BTN, bg=ACCENT, fg="white",
+                  relief="flat", cursor="hand2", padx=10, pady=5,
+                  command=self._rd_browse_file).pack(side="left", padx=(0, 8))
+        tk.Button(file_btns, text="📄 Sample CSV", font=FONT_BTN, bg=BG_INPUT, fg=TEXT_GRAY,
+                  relief="flat", cursor="hand2", padx=10, pady=5,
+                  command=self._rd_create_sample).pack(side="left")
+
+        self.rd_paste_text = tk.Text(
+            bulk_card, height=2, font=FONT_MONO, bg=BG_INPUT, fg=TEXT_WHITE,
+            insertbackground=TEXT_WHITE, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
+        )
+        self.rd_paste_text.pack(fill="x", pady=(0, 5))
+        tk.Button(bulk_card, text="📥 Load Pasted Pairs", font=FONT_BTN, bg=BG_INPUT, fg=TEXT_WHITE,
+                  relief="flat", cursor="hand2", padx=10, pady=4,
+                  command=self._rd_load_pasted).pack(fill="x")
+
+        # 3. Settings
+        cfg_card = tk.Frame(left, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=10)
+        cfg_card.pack(fill="x")
+        tk.Label(cfg_card, text="⚙️  Routing Settings",
+                 font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w", pady=(0, 6))
+
+        combo_row = tk.Frame(cfg_card, bg=BG_CARD)
+        combo_row.pack(fill="x", pady=(0, 6))
+        combo_left = tk.Frame(combo_row, bg=BG_CARD)
+        combo_left.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Label(combo_left, text="Routing Engine:", font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w")
+        self.rd_engine_var = tk.StringVar(value=RD_ENGINES[0])
+        ttk.Combobox(combo_left, textvariable=self.rd_engine_var, values=list(RD_ENGINES),
+                     state="readonly", font=FONT_SMALL).pack(fill="x", pady=(2, 0))
+
+        combo_right = tk.Frame(combo_row, bg=BG_CARD)
+        combo_right.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        tk.Label(combo_right, text="Travel Mode:", font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w")
+        self.rd_mode_var = tk.StringVar(value=RD_TRAVEL_MODES[0])
+        ttk.Combobox(combo_right, textvariable=self.rd_mode_var, values=list(RD_TRAVEL_MODES),
+                     state="readonly", font=FONT_SMALL).pack(fill="x", pady=(2, 0))
+
+        self.rd_fallback_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            cfg_card, text="Fallback to Google Maps if OSRM fails / 2W",
+            variable=self.rd_fallback_var, font=FONT_SMALL,
+            bg=BG_CARD, fg=TEXT_WHITE, selectcolor=BG_INPUT,
+            activebackground=BG_CARD, activeforeground=TEXT_WHITE,
+        ).pack(anchor="w", pady=(0, 4))
+
+        w_row = tk.Frame(cfg_card, bg=BG_CARD)
+        w_row.pack(fill="x", pady=(0, 2))
+        tk.Label(w_row, text="Parallel Workers:", font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(side="left")
+        self.rd_workers_var = tk.IntVar(value=4)
+        tk.Scale(
+            w_row, from_=1, to=8, orient="horizontal", variable=self.rd_workers_var,
+            bg=BG_CARD, fg=TEXT_WHITE, troughcolor=BG_INPUT, highlightthickness=0,
+            activebackground=ACCENT, length=140,
+        ).pack(side="right")
+
+        self.rd_headless_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            cfg_card, text="Headless Mode (for Google Maps Selenium)",
+            variable=self.rd_headless_var, font=FONT_SMALL,
+            bg=BG_CARD, fg=TEXT_GRAY, selectcolor=BG_INPUT,
+            activebackground=BG_CARD, activeforeground=TEXT_WHITE,
+        ).pack(anchor="w")
+
+        # ── RIGHT: Stats + Table + Log ────────
+        stats_card = tk.Frame(right, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=18, pady=10)
+        stats_card.pack(fill="x", pady=(0, 12))
+        self.rd_stat_labels = {}
+        for key, label in [("total", "Total"), ("done", "Done"), ("failed", "Failed"),
+                            ("avg_km", "Avg Dist"), ("elapsed", "Elapsed")]:
+            box = tk.Frame(stats_card, bg=BG_CARD)
+            box.pack(side="left", expand=True, fill="x")
+            tk.Label(box, text=label, font=FONT_SMALL, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w")
+            lbl = tk.Label(box, text="0" if key in ("total", "done", "failed") else "—",
+                           font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE)
+            lbl.pack(anchor="w")
+            self.rd_stat_labels[key] = lbl
+
+        table_card = tk.Frame(right, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=18, pady=14)
+        table_card.pack(fill="both", expand=True, pady=(0, 12))
+        tk.Label(table_card, text="🛣️  Route Results",
+                 font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w", pady=(0, 8))
+
+        tf = tk.Frame(table_card, bg=BG_CARD)
+        tf.pack(fill="both", expand=True)
+        ysb = tk.Scrollbar(tf)
+        ysb.pack(side="right", fill="y")
+
+        rd_cols = ("#", "Origin", "Destination", "Distance (km)", "Duration", "Mins", "Mode", "Engine", "Status")
+        self.rd_tree = ttk.Treeview(
+            tf, columns=rd_cols, show="headings", height=10,
+            yscrollcommand=ysb.set, style="Amenity.Treeview",
+        )
+        rd_widths = {
+            "#": 36, "Origin": 145, "Destination": 145, "Distance (km)": 108,
+            "Duration": 105, "Mins": 60, "Mode": 82, "Engine": 92, "Status": 108,
+        }
+        for col in rd_cols:
+            self.rd_tree.heading(col, text=col)
+            self.rd_tree.column(col, width=rd_widths[col], anchor="w")
+        self.rd_tree.pack(fill="both", expand=True)
+        ysb.config(command=self.rd_tree.yview)
+
+        log_card = tk.Frame(right, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=18, pady=12)
+        log_card.pack(fill="x")
+        tk.Label(log_card, text="📡  Live Log",
+                 font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w", pady=(0, 6))
+        rd_lf = tk.Frame(log_card, bg=BG_CARD)
+        rd_lf.pack(fill="x")
+        rd_lsb = tk.Scrollbar(rd_lf)
+        rd_lsb.pack(side="right", fill="y")
+        self.rd_log_box = tk.Text(
+            rd_lf, height=7, font=FONT_MONO, bg=BG_INPUT, fg=TEXT_WHITE,
+            relief="flat", state="disabled", wrap="word", yscrollcommand=rd_lsb.set,
+        )
+        self.rd_log_box.pack(fill="x")
+        rd_lsb.config(command=self.rd_log_box.yview)
+        self.rd_log_box.tag_config("info", foreground=ACCENT2)
+        self.rd_log_box.tag_config("success", foreground=GREEN)
+        self.rd_log_box.tag_config("warn", foreground=YELLOW)
+        self.rd_log_box.tag_config("error", foreground=RED)
+        self.rd_log_box.tag_config("normal", foreground=TEXT_WHITE)
+
+    def _rd_log(self, msg: str, tag: str = "normal"):
+        def _append():
+            self.rd_log_box.config(state="normal")
+            self.rd_log_box.insert("end", msg.rstrip() + "\n", tag)
+            self.rd_log_box.see("end")
+            self.rd_log_box.config(state="disabled")
+        self.root.after(0, _append)
+
+    def _rd_refresh_table(self):
+        for iid in self.rd_tree.get_children():
+            self.rd_tree.delete(iid)
+        for idx, r in enumerate(self.rd_rows):
+            o_str = f"{r['origin_lat']}, {r['origin_lng']}" if r.get("origin_lat") is not None else "Invalid"
+            d_str = f"{r['dest_lat']}, {r['dest_lng']}" if r.get("dest_lat") is not None else "Invalid"
+            dist_str = str(r["distance_km"]) if r.get("distance_km") is not None else "—"
+            dur_str = r.get("duration_text") or "—"
+            mins_str = str(r["duration_mins"]) if r.get("duration_mins") is not None else "—"
+            self.rd_tree.insert(
+                "", "end", iid=str(idx),
+                values=(
+                    idx + 1, o_str, d_str, dist_str, dur_str, mins_str,
+                    r.get("travel_mode", self.rd_mode_var.get()),
+                    r.get("engine", "—"),
+                    r.get("status", "Pending"),
+                ),
+            )
+        self.rd_stat_labels["total"].config(text=str(len(self.rd_rows)))
+        state = "normal" if self.rd_rows else "disabled"
+        self.rd_start_btn.config(state=state)
+
+    def _rd_add_manual_pair(self):
+        p1 = rd_parse_coord_pair(self.rd_origin_var.get())
+        p2 = rd_parse_coord_pair(self.rd_dest_var.get())
+        if not p1 or not p2:
+            messagebox.showwarning(
+                "Invalid Coordinates",
+                "Please enter valid 'lat, lng' pairs for both Origin and Destination.\nExample: 17.0575, 79.2684",
+                parent=self.root,
+            )
+            return
+        self.rd_rows.append({
+            "origin_lat": p1[0], "origin_lng": p1[1],
+            "dest_lat": p2[0], "dest_lng": p2[1],
+            "status": "Pending", "_raw": {},
+        })
+        self._rd_refresh_table()
+        self._rd_log(f"➕ Added pair: ({p1[0]}, {p1[1]}) → ({p2[0]}, {p2[1]})", "info")
+
+    def _rd_browse_file(self):
+        fp = filedialog.askopenfilename(
+            title="Select CSV or Excel File",
+            filetypes=[("Spreadsheets", "*.csv *.xlsx *.xls"), ("All files", "*.*")],
+            parent=self.root,
+        )
+        if not fp:
+            return
+        try:
+            loaded, orig_cols = rd_load_file(fp)
+            self.rd_rows.extend(loaded)
+            self._rd_refresh_table()
+            self._rd_log(
+                f"📂 Loaded {len(loaded)} pair(s) from {os.path.basename(fp)} (columns preserved: {len(orig_cols)})",
+                "info",
+            )
+        except Exception as e:
+            messagebox.showerror("Import Failed", str(e), parent=self.root)
+
+    def _rd_create_sample(self):
+        fp = filedialog.asksaveasfilename(
+            title="Save Sample Route CSV",
+            defaultextension=".csv",
+            initialfile="sample_route_pairs.csv",
+            filetypes=[("CSV files", "*.csv")],
+            parent=self.root,
+        )
+        if not fp:
+            return
+        try:
+            create_sample_route_csv(fp)
+            self._rd_log(f"📄 Created sample CSV: {fp}", "success")
+            if messagebox.askyesno("Load Sample?", "Sample CSV created! Load it into the queue now?", parent=self.root):
+                loaded, _ = rd_load_file(fp)
+                self.rd_rows.extend(loaded)
+                self._rd_refresh_table()
+        except Exception as e:
+            messagebox.showerror("Error", str(e), parent=self.root)
+
+    def _rd_load_pasted(self):
+        raw = self.rd_paste_text.get("1.0", "end").strip()
+        if not raw:
+            return
+        parsed = rd_parse_pasted(raw)
+        if not parsed:
+            messagebox.showwarning("No Pairs Found", "Could not parse any coordinate pairs from the pasted text.", parent=self.root)
+            return
+        self.rd_rows.extend(parsed)
+        self._rd_refresh_table()
+        self._rd_log(f"📥 Loaded {len(parsed)} pasted pair(s)", "info")
+
+    def _rd_clear_all(self):
+        if self.rd_runner is not None:
+            return
+        self.rd_rows = []
+        self.rd_done_count = 0
+        self.rd_fail_count = 0
+        self._rd_refresh_table()
+        self.rd_stat_labels["done"].config(text="0")
+        self.rd_stat_labels["failed"].config(text="0")
+        self.rd_stat_labels["avg_km"].config(text="—")
+        self.rd_stat_labels["elapsed"].config(text="—")
+        self.rd_export_xlsx_btn.config(state="disabled")
+        self.rd_export_csv_btn.config(state="disabled")
+        self.rd_status_label.config(text="⬤  Ready", fg=TEXT_GRAY)
+
+    def _rd_start(self):
+        if not self.rd_rows or self.rd_runner is not None:
+            return
+        self.rd_done_count = 0
+        self.rd_fail_count = 0
+        self.rd_start_time = time.time()
+        self.rd_start_btn.config(state="disabled")
+        self.rd_clear_btn.config(state="disabled")
+        self.rd_stop_btn.config(state="normal")
+        self.rd_export_xlsx_btn.config(state="disabled")
+        self.rd_export_csv_btn.config(state="disabled")
+        self.rd_status_label.config(text="⬤  Calculating...", fg=ACCENT2)
+
+        self.rd_runner = RouteDistanceRunner(
+            rows=self.rd_rows,
+            engine=self.rd_engine_var.get(),
+            travel_mode=self.rd_mode_var.get(),
+            fallback_to_gmaps=self.rd_fallback_var.get(),
+            workers=int(self.rd_workers_var.get()),
+            headless=self.rd_headless_var.get(),
+            on_row_done=self._rd_on_row_done,
+            on_log=self._rd_log,
+            on_complete=self._rd_on_complete,
+        )
+        threading.Thread(target=self.rd_runner.run, daemon=True).start()
+
+    def _rd_stop(self):
+        if self.rd_runner:
+            self.rd_runner.stop()
+            self.rd_status_label.config(text="⬤  Stopping...", fg=YELLOW)
+            self._rd_log("⏹ Stop requested — finishing active request(s)...", "warn")
+
+    def _rd_on_row_done(self, idx: int, updated: dict):
+        self.rd_rows[idx] = updated
+
+        def _ui_update():
+            o_str = f"{updated['origin_lat']}, {updated['origin_lng']}" if updated.get("origin_lat") is not None else "Invalid"
+            d_str = f"{updated['dest_lat']}, {updated['dest_lng']}" if updated.get("dest_lat") is not None else "Invalid"
+            dist_str = str(updated["distance_km"]) if updated.get("distance_km") is not None else "—"
+            dur_str = updated.get("duration_text") or "—"
+            mins_str = str(updated["duration_mins"]) if updated.get("duration_mins") is not None else "—"
+            self.rd_tree.item(
+                str(idx),
+                values=(
+                    idx + 1, o_str, d_str, dist_str, dur_str, mins_str,
+                    updated.get("travel_mode", ""), updated.get("engine", "—"),
+                    updated.get("status", ""),
+                ),
+            )
+            if updated.get("status") == "OK":
+                self.rd_done_count += 1
+            elif updated.get("status") != "Stopped":
+                self.rd_fail_count += 1
+            self.rd_stat_labels["done"].config(text=str(self.rd_done_count))
+            self.rd_stat_labels["failed"].config(text=str(self.rd_fail_count))
+            elapsed = time.time() - (self.rd_start_time or time.time())
+            self.rd_stat_labels["elapsed"].config(text=f"{elapsed:.1f}s")
+            ok_dists = [r["distance_km"] for r in self.rd_rows if r.get("distance_km") is not None]
+            if ok_dists:
+                self.rd_stat_labels["avg_km"].config(text=f"{sum(ok_dists) / len(ok_dists):.2f} km")
+
+        self.root.after(0, _ui_update)
+
+    def _rd_on_complete(self, results: list):
+        self.rd_rows = results
+        saved_count = 0
+        try:
+            saved_count = save_route_distance_results(results)
+        except Exception as db_err:
+            self._rd_log(f"⚠️ Could not save to History DB: {db_err}", "warn")
+
+        def _finish():
+            was_stopped = self.rd_runner.stop_event.is_set() if self.rd_runner else False
+            self.rd_runner = None
+            self.rd_start_btn.config(state="normal" if self.rd_rows else "disabled")
+            self.rd_clear_btn.config(state="normal")
+            self.rd_stop_btn.config(state="disabled")
+            has_rows = "normal" if self.rd_rows else "disabled"
+            self.rd_export_xlsx_btn.config(state=has_rows)
+            self.rd_export_csv_btn.config(state=has_rows)
+            if was_stopped:
+                self.rd_status_label.config(text="⬤  Stopped", fg=YELLOW)
+            else:
+                self.rd_status_label.config(text=f"⬤  Completed ({self.rd_done_count}/{len(self.rd_rows)})", fg=GREEN)
+            self._rd_log("🏁 Route Distance batch finished.", "success" if not was_stopped else "warn")
+            if saved_count > 0:
+                self._rd_log(f"🗄️ Saved {saved_count} route record(s) to History.", "info")
+
+        self.root.after(0, _finish)
+
+    def _rd_export_excel(self):
+        if not self.rd_rows:
+            return
+        fp = filedialog.asksaveasfilename(
+            title="Save Route Distance Excel",
+            defaultextension=".xlsx",
+            initialfile=f"route_distances_{time.strftime('%Y%m%d_%H%M%S')}.xlsx",
+            filetypes=[("Excel files", "*.xlsx")],
+            parent=self.root,
+        )
+        if not fp:
+            return
+        try:
+            rd_export_excel(self.rd_rows, fp)
+            self._rd_log(f"💾 Exported Excel: {fp}", "success")
+            messagebox.showinfo("Export Complete", f"Saved to:\n{fp}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Export Failed", str(e), parent=self.root)
+
+    def _rd_export_csv(self):
+        if not self.rd_rows:
+            return
+        fp = filedialog.asksaveasfilename(
+            title="Save Route Distance CSV",
+            defaultextension=".csv",
+            initialfile=f"route_distances_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+            filetypes=[("CSV files", "*.csv")],
+            parent=self.root,
+        )
+        if not fp:
+            return
+        try:
+            rd_export_csv(self.rd_rows, fp)
+            self._rd_log(f"📄 Exported CSV: {fp}", "success")
+            messagebox.showinfo("Export Complete", f"Saved to:\n{fp}", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Export Failed", str(e), parent=self.root)
+
+
+    # ══════════════════════════════════════════
+    #  TAB 8 — HISTORY (SQLite Database Viewer)
     # ══════════════════════════════════════════
 
     def _build_history_tab(self, parent):
@@ -8326,6 +8805,7 @@ class JarvisApp:
                     f"⚡ Bulk Jobs: {stats.get('bulk_jobs', 0):,}\n"
                     f"🌍 Areas: {stats.get('areas', 0):,}\n"
                     f"🛡️ Validated: {stats.get('validated', 0):,}\n"
+                    f"🛣️ Route Distances: {stats.get('route_distances', 0):,}\n"
                     f"🧱 Checkpoints: {stats.get('checkpoints', 0):,}\n"
                     f"────────────────────\n"
                     f"📊 Total Records: {stats.get('total', 0):,}"
