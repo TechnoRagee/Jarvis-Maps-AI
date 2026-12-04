@@ -458,7 +458,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const copyPsBtns = document.querySelectorAll(".btn-copy-powershell");
   copyPsBtns.forEach(btn => {
     btn.addEventListener("click", () => {
-      const psCmd = `Get-FileHash -Path .\\JarvisMapsAI_Windows_x64.zip -Algorithm SHA256`;
+      const psCmd = `Get-FileHash -Path .\\JarvisMapsAI_Setup_v1.1.exe -Algorithm SHA256`;
       copyText(psCmd, "Copied PowerShell validation command to clipboard!");
     });
   });
