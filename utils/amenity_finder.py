@@ -110,7 +110,7 @@ AMENITY_CATEGORIES = {
     ],
     "🛕 Religion & Worship": [
         "place_of_worship", "temple", "mosque", "church",
-        "gurudwara", "monastery", "ashram",
+        "gurudwara", "monastery", "ashram", "madarsa", "mandir", "dargah", 
     ],
     "🌳 Parks & Recreation": [
         "park", "stadium", "cinema", "theatre", "gym",
@@ -137,9 +137,9 @@ AMENITY_CATEGORIES = {
         "community_centre", "social_facility", "shelter",
         "orphanage", "old_age_home", "ngo_office",
     ],
-    "🏗️ Public Utilities": [
+    "🏗️ Public Infrastructure": [
         "water_point", "waste_disposal", "recycling",
-        "toilets", "drinking_water", "telephone_booth", "post_box",
+        "toilets", "drinking_water", "telephone_booth", "post_box", "sulabh_shochalaya", "public_toilets", "public_urinal", "public_drinking_water",
     ],
     "💼 Professional & Corporate": [
         "lawyer", "accountant", "travel_agency",
@@ -178,7 +178,7 @@ AMENITY_CATEGORIES = {
     ],
     "🏘️ Residential Complexes": [
         "apartment", "apartment_complex", "housing_complex",
-        "residential_building", "residential_society", "gated_community",
+        "residential_building", "residential_society", "gated_community", "pocket",
     ],
     "🎉 Events & Banquets": [
         "banquet_hall",
@@ -2385,6 +2385,47 @@ CATEGORY_SYNONYMS = {
         "church", "cathedral", "chapel", "catholic", "protestant",
         "place of worship",
     ),
+    "mandir": (
+        "temple", "hindu temple", "mandir", "jain temple", "shrine",
+        "place of worship",
+    ),
+    "madarsa": (
+        "madarsa", "madrasa", "islamic school", "religious school",
+        "mosque", "masjid", "school", "educational institution",
+        "place of worship",
+    ),
+    "dargah": (
+        "dargah", "shrine", "mausoleum", "tomb", "mosque",
+        "religious destination", "place of worship",
+    ),
+    "toilets": (
+        "toilet", "toilets", "public bathroom", "restroom",
+        "public toilet", "washroom", "sulabh",
+    ),
+    "sulabh_shochalaya": (
+        "sulabh", "shochalaya", "shauchalaya", "public bathroom",
+        "public toilet", "toilet", "restroom", "washroom", "lavatory",
+    ),
+    "public_toilets": (
+        "public bathroom", "public toilet", "toilet", "restroom",
+        "washroom", "lavatory", "sulabh",
+    ),
+    "public_urinal": (
+        "urinal", "public bathroom", "public toilet", "toilet",
+        "restroom", "washroom", "sulabh",
+    ),
+    "drinking_water": (
+        "drinking water", "water fountain", "water cooler",
+        "piao", "water point", "water utility",
+    ),
+    "public_drinking_water": (
+        "drinking water", "water fountain", "water cooler",
+        "piao", "water point", "water utility", "water kiosk",
+    ),
+    "pocket": (
+        "pocket", "housing complex", "housing society",
+        "residential", "apartment", "neighborhood", "sublocality",
+    ),
     "zoo": ("zoo", "zoological", "wildlife park", "animal park", "safari"),
     "aquarium": ("aquarium", "marine", "oceanarium"),
     "theme_park": (
@@ -2781,7 +2822,7 @@ TYPE_FAMILIES = {
         "supermarket", "mall", "grocery", "pharmacy", "store",
         "pet shop", "footwear", "stationery",
     ),
-    "worship": ("temple", "mosque", "church", "gurudwara", "mandir", "ashram"),
+    "worship": ("temple", "mosque", "church", "gurudwara", "mandir", "ashram", "madarsa", "madrasa", "dargah", "shrine"),
     "leisure": (
         "zoo", "aquarium", "museum", "cinema", "theme park",
         "water park", "gaming zone", "stadium", "sports complex",
@@ -2872,6 +2913,8 @@ AMENITY_FAMILY = {
     "auto_parts_store": "automobile", "florist": "retail", "electrical_store": "retail",
     "temple": "worship", "mosque": "worship", "church": "worship",
     "gurudwara": "worship", "place_of_worship": "worship",
+    "mandir": "worship", "madarsa": "worship", "dargah": "worship",
+    "monastery": "worship", "ashram": "worship",
     "cinema": "leisure", "zoo": "leisure", "aquarium": "leisure",
     "theme_park": "leisure", "water_park": "leisure",
     "national_park": "leisure", "museum": "leisure", "park": "leisure",
@@ -3234,6 +3277,21 @@ def _overpass_search(amenity: str, area: str,
   way["amenity"="events_venue"](area.searchArea);
   node["community_centre"~"marriage_hall|banquet_hall"](area.searchArea);
   way["community_centre"~"marriage_hall|banquet_hall"](area.searchArea);
+"""
+    elif amenity in ("sulabh_shochalaya", "public_toilets", "public_urinal"):
+        extra_clauses = """
+  node["amenity"="toilets"](area.searchArea);
+  way["amenity"="toilets"](area.searchArea);
+"""
+    elif amenity == "public_drinking_water":
+        extra_clauses = """
+  node["amenity"="drinking_water"](area.searchArea);
+  way["amenity"="drinking_water"](area.searchArea);
+"""
+    elif amenity in ("mandir", "dargah", "madarsa"):
+        extra_clauses = """
+  node["amenity"="place_of_worship"](area.searchArea);
+  way["amenity"="place_of_worship"](area.searchArea);
 """
 
     if area_id:
