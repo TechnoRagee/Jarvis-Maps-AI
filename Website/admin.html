@@ -570,7 +570,10 @@
       <form id="admin-login-form" onsubmit="handleAdminLogin(event)">
         <div class="form-group" style="text-align: left;">
           <label class="form-label" for="admin-secret-input">Admin Secret Key</label>
-          <input type="password" id="admin-secret-input" class="form-input" placeholder="Enter admin secret key" required autofocus autocomplete="off">
+          <div style="position: relative; display: flex; align-items: center;">
+            <input type="password" id="admin-secret-input" class="form-input" placeholder="Enter admin secret key" required autofocus autocomplete="new-password" style="padding-right: 64px;">
+            <button type="button" onclick="toggleAdminSecretVisibility()" id="toggle-secret-btn" style="position: absolute; right: 8px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); color: #94a3b8; font-size: 0.72rem; padding: 4px 8px; border-radius: 6px; cursor: pointer;">Show</button>
+          </div>
         </div>
 
         <div class="form-group" style="text-align: left;">
@@ -1086,6 +1089,18 @@
       }
     });
 
+    function toggleAdminSecretVisibility() {
+      const inp = document.getElementById("admin-secret-input");
+      const btn = document.getElementById("toggle-secret-btn");
+      if (inp.type === "password") {
+        inp.type = "text";
+        btn.innerText = "Hide";
+      } else {
+        inp.type = "password";
+        btn.innerText = "Show";
+      }
+    }
+
     // Handle Admin Login Submission
     async function handleAdminLogin(e) {
       e.preventDefault();
@@ -1127,7 +1142,7 @@
         });
 
         if (resp.status === 401 || resp.status === 403) {
-          throw new Error("Invalid Admin Secret Key. Access denied.");
+          throw new Error(`Invalid Admin Secret Key (${adminSecret.length} chars sent). Access denied.`);
         }
 
         if (!resp.ok) {
