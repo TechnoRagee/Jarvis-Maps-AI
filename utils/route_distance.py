@@ -322,13 +322,14 @@ def query_google_maps(
     d_lat: float,
     d_lng: float,
     travel_mode: str = "Driving",
+    wait_seconds: int = 20,
 ) -> dict:
     """
     Query Google Maps Directions via an existing Selenium driver.
     """
+    from selenium.common.exceptions import TimeoutException
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support.ui import WebDriverWait
-    from selenium.webdriver.support import expected_conditions as EC
 
     mode_map = {
         "Driving": "driving",
@@ -344,14 +345,13 @@ def query_google_maps(
     try:
         driver.get(url)
 
-        # Wait up to 15s for the directions trip summary panel to render
         trip_selectors = (
             "div[id^='section-directions-trip-']",
             "div.MespJc",
-            "div[role='main']",
+            "div.XdKEzd",
         )
-        WebDriverWait(driver, 15).until(
-            lambda d: any(d.find_elements(By.CSS_SELECTOR, sel) for sel in trip_selectors[:2])
+        WebDriverWait(driver, wait_seconds).until(
+            lambda d: any(d.find_elements(By.CSS_SELECTOR, sel) for sel in trip_selectors)
             or "sorry, we could not calculate directions" in d.page_source.lower()
             or "can't find a way there" in d.page_source.lower()
         )
@@ -369,8 +369,11 @@ def query_google_maps(
             except Exception:
                 pass
 
-        # Read first route trip card text
-        trips = driver.find_elements(By.CSS_SELECTOR, "div[id^='section-directions-trip-'], div.MespJc")
+        # Read route trip card text (supports multi-route list & compact single-route card)
+        trips = driver.find_elements(
+            By.CSS_SELECTOR,
+            "div[id^='section-directions-trip-'], div.MespJc, div.XdKEzd"
+        )
         for trip in trips:
             txt = (trip.text or "").strip()
             if not txt:
@@ -403,13 +406,24 @@ def query_google_maps(
             "engine": "Google Maps",
             "status": "Parse Error",
         }
-    except Exception as exc:
+    except TimeoutException:
         return {
             "distance_km": None,
             "duration_mins": None,
             "duration_text": "—",
             "engine": "Google Maps",
-            "status": f"Error: {str(exc)[:60]}",
+            "status": f"Timeout ({wait_seconds}s)",
+        }
+    except Exception as exc:
+        msg = (getattr(exc, "msg", None) or str(exc) or type(exc).__name__).splitlines()[0].strip()
+        if not msg or msg == "Message:":
+            msg = type(exc).__name__
+        return {
+            "distance_km": None,
+            "duration_mins": None,
+            "duration_text": "—",
+            "engine": "Google Maps",
+            "status": f"Error: {msg[:60]}",
         }
 
 
@@ -461,6 +475,34 @@ class RouteDistanceRunner:
                 self._drivers.append(drv)
         return drv
 
+    def _reset_driver(self):
+        drv = getattr(self._thread_local, "driver", None)
+        if drv is not None:
+            with self._drivers_lock:
+                if drv in self._drivers:
+                    self._drivers.remove(drv)
+            try:
+                drv.quit()
+            except Exception:
+                pass
+            self._thread_local.driver = None
+
+    def _run_gmaps_with_retry(self, o_lat: float, o_lng: float, d_lat: float, d_lng: float) -> dict:
+        for attempt in range(2):
+            if self.stop_event.is_set():
+                return {
+                    "distance_km": None, "duration_mins": None,
+                    "duration_text": "—", "engine": "Google Maps", "status": "Stopped",
+                }
+            drv = self._get_driver()
+            res = query_google_maps(drv, o_lat, o_lng, d_lat, d_lng, travel_mode=self.travel_mode)
+            if res["status"] in ("OK", "No Route"):
+                return res
+            if attempt == 0:
+                self._reset_driver()
+                time.sleep(0.6)
+        return res
+
     def _close_all_drivers(self):
         with self._drivers_lock:
             for drv in self._drivers:
@@ -490,6 +532,17 @@ class RouteDistanceRunner:
                 "status": row.get("status") or "Invalid Coords",
             }
 
+        if abs(float(o_lat) - float(d_lat)) < 1e-6 and abs(float(o_lng) - float(d_lng)) < 1e-6:
+            return idx, {
+                **row,
+                "distance_km": 0.0,
+                "duration_mins": 0.0,
+                "duration_text": "0 mins",
+                "travel_mode": self.travel_mode,
+                "engine": "Direct",
+                "status": "OK",
+            }
+
         use_gmaps = "Google" in self.engine
         # Public OSRM demo only supports reliable driving; use Google Maps for Two-Wheeler if fallback enabled
         if not use_gmaps and self.travel_mode == "Two-Wheeler" and self.fallback_to_gmaps:
@@ -499,11 +552,13 @@ class RouteDistanceRunner:
             res = query_osrm(o_lat, o_lng, d_lat, d_lng, travel_mode=self.travel_mode)
             if res["status"] != "OK" and self.fallback_to_gmaps and not self.stop_event.is_set():
                 self._log(f"   ⚠️ Row {idx + 1}: OSRM ({res['status']}) — falling back to Google Maps...", "warn")
-                drv = self._get_driver()
-                res = query_google_maps(drv, o_lat, o_lng, d_lat, d_lng, travel_mode=self.travel_mode)
+                res = self._run_gmaps_with_retry(o_lat, o_lng, d_lat, d_lng)
         else:
-            drv = self._get_driver()
-            res = query_google_maps(drv, o_lat, o_lng, d_lat, d_lng, travel_mode=self.travel_mode)
+            res = self._run_gmaps_with_retry(o_lat, o_lng, d_lat, d_lng)
+            if res["status"] not in ("OK", "No Route", "Stopped") and self.fallback_to_gmaps and self.travel_mode != "Two-Wheeler":
+                osrm_res = query_osrm(o_lat, o_lng, d_lat, d_lng, travel_mode=self.travel_mode)
+                if osrm_res["status"] == "OK":
+                    res = osrm_res
 
         merged = {
             **row,

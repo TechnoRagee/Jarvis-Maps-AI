@@ -1,27 +1,37 @@
 """
 updater.py
 ----------
-Jarvis Maps AI — In-App Update Checker & Notification Engine.
-Checks for online updates on startup and notifies the user with direct links to the website.
+Jarvis Maps AI — In-App Update Checker & 1-Click Installer Engine.
+Checks the live Vercel manifest (version.json) on startup / manual click,
+downloads the latest Setup .EXE with live progress, verifies integrity,
+and upgrades the installed app in-place before relaunching.
 """
 
-import os
-import sys
-import re
+import hashlib
 import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
 import threading
-import webbrowser
-import urllib.request
-import urllib.error
 import tkinter as tk
-import tkinter.messagebox as messagebox
+from tkinter import messagebox, ttk
+import webbrowser
 
-CURRENT_VERSION = "1.0.0"
-DEFAULT_UPDATE_URL = os.getenv("JARVIS_UPDATE_URL", "http://localhost:8080/version.json")
+import certifi
+import requests
+
+CURRENT_VERSION = "1.1.0"
+DEFAULT_UPDATE_URL = os.getenv(
+    "JARVIS_UPDATE_URL",
+    "https://jarvis-maps-ai.vercel.app/version.json",
+)
+FALLBACK_DOWNLOAD_PAGE = "https://jarvis-maps-ai.vercel.app/#download"
 
 
 def parse_version_tuple(version_str: str) -> tuple:
-    """Parses a version string into a comparable tuple of integers (e.g. '1.2.3' -> (1, 2, 3))."""
+    """Parse a version string into a comparable tuple of integers (e.g. '1.2.3' -> (1, 2, 3))."""
     if not version_str:
         return (0, 0, 0)
     nums = re.findall(r"\d+", str(version_str))
@@ -29,24 +39,26 @@ def parse_version_tuple(version_str: str) -> tuple:
 
 
 def is_version_newer(latest_version: str, current_version: str = CURRENT_VERSION) -> bool:
-    """Returns True if latest_version is strictly higher than current_version."""
-    v_latest = parse_version_tuple(latest_version)
-    v_curr = parse_version_tuple(current_version)
-    return v_latest > v_curr
+    """Return True if latest_version is strictly higher than current_version."""
+    return parse_version_tuple(latest_version) > parse_version_tuple(current_version)
 
 
-def fetch_version_manifest(manifest_url: str = None, timeout: float = 3.5) -> dict | None:
-    """Synchronously fetches the online version manifest JSON from the website/server."""
+def fetch_version_manifest(manifest_url: str = None, timeout: float = 6.0) -> dict | None:
+    """Synchronously fetch the online version manifest JSON from Vercel/server."""
     url = manifest_url or DEFAULT_UPDATE_URL
     try:
-        req = urllib.request.Request(
+        resp = requests.get(
             url,
-            headers={"User-Agent": f"JarvisMapsAI-Updater/{CURRENT_VERSION}", "Accept": "application/json"}
+            timeout=timeout,
+            verify=certifi.where(),
+            headers={
+                "User-Agent": f"JarvisMapsAI-Updater/{CURRENT_VERSION}",
+                "Accept": "application/json",
+                "Cache-Control": "no-cache",
+            },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            if response.status == 200:
-                data = json.loads(response.read().decode("utf-8"))
-                return data
+        if resp.status_code == 200:
+            return resp.json()
     except Exception:
         pass
     return None
@@ -54,7 +66,7 @@ def fetch_version_manifest(manifest_url: str = None, timeout: float = 3.5) -> di
 
 def check_for_updates_async(root: tk.Tk, on_result, manifest_url: str = None, silent_if_latest: bool = True):
     """
-    Checks for updates in a background thread to prevent UI freezing.
+    Check for updates in a background thread to avoid UI freezing.
     Calls on_result(result_dict) on the Tkinter main thread via root.after.
     """
     def _worker():
@@ -77,21 +89,25 @@ def check_for_updates_async(root: tk.Tk, on_result, manifest_url: str = None, si
                 "latest_version": latest_ver,
                 "release_name": manifest.get("release_name", f"Jarvis Maps AI v{latest_ver}"),
                 "release_date": manifest.get("release_date", ""),
-                "download_url": manifest.get("download_url", "http://localhost:8080/#download"),
+                "download_url": manifest.get("download_url", FALLBACK_DOWNLOAD_PAGE),
+                "sha256": str(manifest.get("sha256") or "").strip().lower(),
                 "changelog": manifest.get("changelog", []),
                 "critical": manifest.get("critical", False),
                 "silent": silent_if_latest,
             }
 
-        if root and root.winfo_exists():
-            root.after(0, lambda: on_result(res))
+        try:
+            if root and root.winfo_exists():
+                root.after(0, lambda: on_result(res))
+        except Exception:
+            pass
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
 def open_website_download(url: str = None):
-    """Launches the user's default web browser to the download portal."""
-    target_url = url or "http://localhost:8080/#download"
+    """Launch the user's default web browser to the download URL/portal."""
+    target_url = url or FALLBACK_DOWNLOAD_PAGE
     try:
         webbrowser.open_new_tab(target_url)
     except Exception:
@@ -101,15 +117,100 @@ def open_website_download(url: str = None):
             pass
 
 
+def download_installer(
+    download_url: str,
+    dest_path: str,
+    *,
+    expected_sha256: str = "",
+    progress_callback=None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """
+    Stream the installer EXE to `dest_path`, verifying PE magic bytes and optional SHA-256.
+    Returns (success, error_message).
+    """
+    try:
+        with requests.get(
+            download_url,
+            stream=True,
+            allow_redirects=True,
+            timeout=30,
+            verify=certifi.where(),
+            headers={"User-Agent": f"JarvisMapsAI-Updater/{CURRENT_VERSION}"},
+        ) as resp:
+            if resp.status_code != 200:
+                return False, f"Download failed (HTTP {resp.status_code})."
+
+            total_bytes = int(resp.headers.get("Content-Length", 0) or 0)
+            downloaded = 0
+            sha = hashlib.sha256()
+
+            with open(dest_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if cancel_event and cancel_event.is_set():
+                        return False, "Download cancelled."
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    sha.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback:
+                        progress_callback(downloaded, total_bytes)
+
+        if downloaded < 1024 * 100:
+            return False, "Downloaded file is unexpectedly small — check the release URL."
+
+        with open(dest_path, "rb") as f:
+            if f.read(2) != b"MZ":
+                return False, "Downloaded file is not a valid Windows executable (.exe)."
+
+        if expected_sha256:
+            actual_sha = sha.hexdigest().lower()
+            if actual_sha != expected_sha256.lower():
+                return False, "Checksum mismatch — update aborted for safety."
+
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)[:140]
+
+
+def launch_silent_upgrade(installer_path: str, app_root: tk.Tk | None = None):
+    """
+    Launch the Inno Setup installer cleanly, close the running app so files
+    can be overwritten, and relaunch JarvisMapsAI.exe once the upgrade completes.
+    """
+    is_frozen = getattr(sys, "frozen", False)
+    if is_frozen:
+        exe_path = os.path.abspath(sys.executable)
+        cmd = (
+            f'ping 127.0.0.1 -n 3 >nul & '
+            f'"{installer_path}" /SILENT /CLOSEAPPLICATIONS /NOCANCEL & '
+            f'start "" "{exe_path}"'
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        subprocess.Popen(["cmd.exe", "/c", cmd], creationflags=creationflags)
+        if app_root:
+            try:
+                app_root.destroy()
+            except Exception:
+                pass
+        os._exit(0)
+    else:
+        # Development mode: open standard interactive installer
+        subprocess.Popen([installer_path])
+
+
 class UpdateNotificationDialog:
-    """Modern dark theme modal window alerting the user to a new software release."""
+    """Modern dark theme modal window with 1-click in-app download & install."""
+
     def __init__(self, parent: tk.Tk, update_info: dict):
+        self.parent = parent
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("🚀 Update Available — Jarvis Maps AI")
         self.dialog.configure(bg="#0b0f19")
         self.dialog.resizable(False, False)
 
-        w, h = 530, 480
+        w, h = 550, 520
         sw = self.dialog.winfo_screenwidth()
         sh = self.dialog.winfo_screenheight()
         x = max(0, (sw - w) // 2)
@@ -119,18 +220,25 @@ class UpdateNotificationDialog:
         self.dialog.grab_set()
 
         self.update_info = update_info
+        self.cancel_event = threading.Event()
+        self._downloading = False
+        self.dialog.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_ui()
 
+    def _on_close(self):
+        if self._downloading:
+            self.cancel_event.set()
+        self.dialog.destroy()
+
     def _build_ui(self):
-        card = tk.Frame(self.dialog, bg="#111827", highlightthickness=1, highlightbackground="#374151", padx=24, pady=22)
+        card = tk.Frame(self.dialog, bg="#111827", highlightthickness=1, highlightbackground="#374151", padx=24, pady=20)
         card.pack(fill="both", expand=True, padx=14, pady=14)
 
-        # Header with icon
         header_row = tk.Frame(card, bg="#111827")
-        header_row.pack(fill="x", pady=(0, 14))
+        header_row.pack(fill="x", pady=(0, 12))
 
         tk.Label(header_row, text="🚀", font=("Segoe UI", 26), bg="#111827").pack(side="left", padx=(0, 12))
-        
+
         title_col = tk.Frame(header_row, bg="#111827")
         title_col.pack(side="left", fill="x", expand=True)
 
@@ -139,24 +247,22 @@ class UpdateNotificationDialog:
         rel_name = self.update_info.get("release_name", "A new version of Jarvis Maps AI is ready.")
         tk.Label(title_col, text=rel_name, font=("Segoe UI", 9), bg="#111827", fg="#9ca3af").pack(anchor="w", pady=(2, 0))
 
-        # Version comparison badge
         badge_box = tk.Frame(card, bg="#1f2937", highlightthickness=1, highlightbackground="#374151", padx=12, pady=8)
-        badge_box.pack(fill="x", pady=(0, 14))
+        badge_box.pack(fill="x", pady=(0, 12))
 
         curr_v = self.update_info.get("current_version", CURRENT_VERSION)
         rel_date = self.update_info.get("release_date", "Recently Released")
-        
+
         tk.Label(
             badge_box,
             text=f"Current: v{curr_v}   ➜   Latest: v{latest_v}   •   Released: {rel_date}",
             font=("Consolas", 10, "bold"), bg="#1f2937", fg="#38bdf8"
         ).pack(anchor="w")
 
-        # Changelog section
         tk.Label(card, text="What's New in this Release:", font=("Segoe UI", 10, "bold"), bg="#111827", fg="#e5e7eb").pack(anchor="w", pady=(0, 6))
 
         changelog_frame = tk.Frame(card, bg="#0d1117", highlightthickness=1, highlightbackground="#21262d", padx=12, pady=10)
-        changelog_frame.pack(fill="both", expand=True, pady=(0, 16))
+        changelog_frame.pack(fill="both", expand=True, pady=(0, 12))
 
         items = self.update_info.get("changelog", [])
         if not items:
@@ -166,30 +272,117 @@ class UpdateNotificationDialog:
             row = tk.Frame(changelog_frame, bg="#0d1117")
             row.pack(fill="x", pady=2)
             tk.Label(row, text="•", font=("Segoe UI", 10, "bold"), bg="#0d1117", fg="#34d399").pack(side="left", padx=(0, 6), anchor="n")
-            tk.Label(row, text=item, font=("Segoe UI", 9), bg="#0d1117", fg="#d1d5db", wraplength=410, justify="left").pack(side="left", fill="x", expand=True)
+            tk.Label(row, text=item, font=("Segoe UI", 9), bg="#0d1117", fg="#d1d5db", wraplength=430, justify="left").pack(side="left", fill="x", expand=True)
 
-        # Action Buttons
+        # Download progress bar & status (hidden text until started)
+        self.progress_lbl = tk.Label(card, text="", font=("Segoe UI", 9), bg="#111827", fg="#38bdf8", anchor="w")
+        self.progress_lbl.pack(fill="x", pady=(0, 4))
+
+        self.progress_bar = ttk.Progressbar(card, mode="determinate", maximum=100)
+        self.progress_bar.pack(fill="x", pady=(0, 12))
+
         btn_row = tk.Frame(card, bg="#111827")
         btn_row.pack(fill="x")
 
-        download_url = self.update_info.get("download_url", "http://localhost:8080/#download")
+        download_url = self.update_info.get("download_url", FALLBACK_DOWNLOAD_PAGE)
+        expected_sha = self.update_info.get("sha256", "")
 
-        def _on_download():
+        self.install_btn = tk.Button(
+            btn_row,
+            text="⬇️ Download & Install Update",
+            font=("Segoe UI", 10, "bold"),
+            bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8", activeforeground="#ffffff",
+            relief="flat", cursor="hand2", padx=14, pady=8,
+            command=lambda: self._start_in_app_update(download_url, latest_v, expected_sha),
+        )
+        self.install_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        tk.Button(
+            btn_row,
+            text="🌐 Website",
+            font=("Segoe UI", 9),
+            bg="#1f2937", fg="#d1d5db", activebackground="#374151", activeforeground="#ffffff",
+            relief="flat", cursor="hand2", padx=10, pady=8,
+            command=lambda: open_website_download(download_url),
+        ).pack(side="left", padx=(0, 8))
+
+        self.later_btn = tk.Button(
+            btn_row,
+            text="Later",
+            font=("Segoe UI", 9),
+            bg="#1f2937", fg="#9ca3af", activebackground="#374151", activeforeground="#f3f4f6",
+            relief="flat", cursor="hand2", padx=12, pady=8,
+            command=self._on_close,
+        )
+        self.later_btn.pack(side="right")
+
+    def _start_in_app_update(self, download_url: str, latest_v: str, expected_sha: str):
+        if self._downloading:
+            return
+        if not str(download_url).lower().endswith(".exe"):
             open_website_download(download_url)
             self.dialog.destroy()
+            return
 
-        # Download / Update button
-        download_btn = tk.Button(
-            btn_row, text="🌐 Download Update from Website", font=("Segoe UI", 10, "bold"),
-            bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8", activeforeground="#ffffff",
-            relief="flat", cursor="hand2", padx=16, pady=8, command=_on_download
-        )
-        download_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._downloading = True
+        self.cancel_event.clear()
+        self.install_btn.config(state="disabled", text="⏳ Downloading...")
+        self.later_btn.config(text="Cancel")
+        self.progress_lbl.config(text="Connecting to release server...", fg="#38bdf8")
 
-        # Later button
-        later_btn = tk.Button(
-            btn_row, text="Remind Later", font=("Segoe UI", 9),
-            bg="#1f2937", fg="#9ca3af", activebackground="#374151", activeforeground="#f3f4f6",
-            relief="flat", cursor="hand2", padx=14, pady=8, command=self.dialog.destroy
-        )
-        later_btn.pack(side="right")
+        safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", str(latest_v))
+        dest_path = os.path.join(tempfile.gettempdir(), f"JarvisMapsAI_Setup_v{safe_ver}.exe")
+
+        def _on_progress(done: int, total: int):
+            def _ui():
+                if not self.dialog.winfo_exists():
+                    return
+                done_mb = done / (1024 * 1024)
+                if total > 0:
+                    pct = min(100, int(done * 100 / total))
+                    total_mb = total / (1024 * 1024)
+                    self.progress_bar["value"] = pct
+                    self.progress_lbl.config(text=f"Downloading update: {done_mb:.1f} / {total_mb:.1f} MB ({pct}%)")
+                else:
+                    self.progress_lbl.config(text=f"Downloading update: {done_mb:.1f} MB...")
+            try:
+                self.dialog.after(0, _ui)
+            except Exception:
+                pass
+
+        def _worker():
+            ok, err = download_installer(
+                download_url,
+                dest_path,
+                expected_sha256=expected_sha,
+                progress_callback=_on_progress,
+                cancel_event=self.cancel_event,
+            )
+
+            def _done():
+                self._downloading = False
+                if not self.dialog.winfo_exists():
+                    return
+                if ok:
+                    self.progress_bar["value"] = 100
+                    self.progress_lbl.config(text="✅ Download complete! Launching installer...", fg="#34d399")
+                    self.dialog.update_idletasks()
+                    launch_silent_upgrade(dest_path, self.parent)
+                    if not getattr(sys, "frozen", False):
+                        messagebox.showinfo(
+                            "Installer Launched",
+                            f"Downloaded and started:\n{dest_path}",
+                            parent=self.dialog,
+                        )
+                        self.dialog.destroy()
+                else:
+                    self.install_btn.config(state="normal", text="⬇️ Retry Download")
+                    self.later_btn.config(text="Later")
+                    self.progress_lbl.config(text=f"❌ {err}", fg="#fb7185")
+
+            try:
+                self.dialog.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()

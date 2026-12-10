@@ -102,7 +102,7 @@ AMENITY_CATEGORIES = {
         "cng_fitment_center",
     ],
     "🏛️ Government & Civic Services": [
-        "courthouse", "post_office", "townhall", "embassy",
+        "courthouse", "post_office", "speed_post", "townhall", "embassy",
         "prison", "government", "polling_station",
         "passport_office", "rto_office", "sub_registrar_office",
         "municipal_corporation", "public_service_center",
@@ -553,6 +553,113 @@ def fetch_amenities(amenity: str, area: str, level: str,
 #  SELENIUM SCRAPER
 # ─────────────────────────────────────────────
 
+def _scroll_and_harvest(
+    driver,
+    panel,
+    *,
+    max_scrolls: int,
+    limit: int,
+    amenity: str,
+    area: str,
+    anchor: dict | None,
+    radius_km: float,
+    strict_category: bool,
+    log,
+    by_href: dict[str, dict],
+    stop_on_out_of_area: bool = True,
+) -> int:
+    """Scroll a Google Maps feed panel and accumulate cards into `by_href`."""
+    prev_count = len(by_href)
+    no_change_count = 0
+    NO_CHANGE_LIMIT = 3
+    scroll_attempts = 0
+    last_gated_count = -1
+    good_count = 0
+
+    while scroll_attempts < max_scrolls:
+        harvested = _harvest_cards(driver)
+
+        if not harvested and not by_href:
+            time.sleep(2.0)
+            harvested = _harvest_cards(driver)
+
+        for card in harvested:
+            key = card.get("href") or card.get("name")
+            if key and key not in by_href:
+                by_href[key] = card
+
+        current_count = len(by_href)
+
+        if current_count != last_gated_count:
+            good_count = len(
+                _apply_gates(
+                    list(by_href.values()),
+                    amenity=amenity,
+                    area=area,
+                    anchor=anchor,
+                    radius_km=radius_km,
+                    strict_category=strict_category,
+                    limit=limit,
+                    log=None,
+                )[0]
+            )
+            last_gated_count = current_count
+
+        log(
+            f"   Collected {current_count} places ({good_count} usable)...",
+            "normal",
+        )
+
+        if good_count >= limit:
+            log("   ✅ Reached limit", "info")
+            break
+
+        if stop_on_out_of_area and good_count == 0 and current_count >= 20:
+            log(
+                f"   ⚠️  {current_count} places found, none inside "
+                f"{area} — stopping early",
+                "warn",
+            )
+            break
+
+        if current_count == prev_count:
+            no_change_count += 1
+            if no_change_count >= NO_CHANGE_LIMIT:
+                log(
+                    f"   📄 No new results after {NO_CHANGE_LIMIT} "
+                    "scrolls — stopping",
+                    "info",
+                )
+                break
+        else:
+            no_change_count = 0
+
+        prev_count = current_count
+
+        try:
+            driver.execute_script("arguments[0].scrollTop += 1000", panel)
+            time.sleep(1.5)
+
+            page_src = driver.page_source
+            end_indicators = [
+                "You've reached the end",
+                "No more results",
+                "नतीजे खत्म",
+                "सभी नतीजे दिखाए",
+                'role="img" aria-label="End',
+                "section-no-result",
+            ]
+            if any(ind in page_src for ind in end_indicators):
+                log("   📄 End of results detected", "info")
+                break
+        except Exception:
+            pass
+
+        scroll_attempts += 1
+
+    return good_count
+
+
 def _selenium_search(
     query: str,
     amenity: str,
@@ -591,184 +698,163 @@ def _selenium_search(
         if radius_km is None:
             radius_km = anchor["radius_km"] if anchor else DEFAULT_RADIUS_KM
 
-        # ── Step 1: Load results panel ────────────────────────────────────
-        query = _qualify_query(query, area, anchor, log)
-        search_url = _build_search_url(query, anchor)
-        driver.get(search_url)
+        # ── Step 1 & 2: Load & harvest (Auto Grid if limit > 120) ─────────
+        by_href: dict[str, dict] = {}
+        grid_mode = limit > 120 and anchor is not None
 
-        try:
-            WebDriverWait(driver, 15).until(
-                lambda d: (
-                    bool(d.find_elements(By.CSS_SELECTOR, "div[role='feed']"))
-                    or bool(
-                        d.find_elements(
-                            By.CSS_SELECTOR,
-                            "h1.DUwDvf, h1.fontHeadlineLarge",
-                        )
-                    )
-                )
-            )
-        except TimeoutException:
-            log("Google Maps result panel timed out", "warn")
-            return []
-
-        if anchor is None:
-            v_lat, v_lng, v_source = _extract_coords(driver.current_url, allow_viewport_fallback=True)
-            if v_lat is not None and v_lng is not None:
-                eff_radius = radius_km or DEFAULT_RADIUS_KM
-                anchor = {
-                    "lat": v_lat,
-                    "lng": v_lng,
-                    "radius_km": eff_radius,
-                    "source": "google_viewport",
-                    "bbox": (
-                        v_lat - eff_radius / _KM_PER_DEGREE_LAT,
-                        v_lat + eff_radius / _KM_PER_DEGREE_LAT,
-                        v_lng - eff_radius / (_KM_PER_DEGREE_LAT * math.cos(math.radians(v_lat))),
-                        v_lng + eff_radius / (_KM_PER_DEGREE_LAT * math.cos(math.radians(v_lat))),
-                    ),
-                }
-                log(f"   📍 Fallback viewport anchor resolved from map ({v_lat:.4f}, {v_lng:.4f})", "info")
-
-        log("📄 Collecting places from results panel...", "info")
-
-        # The feed container appears before its cards do. Harvesting on the
-        # bare container is what produced empty runs, so wait for links.
-        try:
-            WebDriverWait(driver, 10).until(
-                lambda d: len(
-                    d.find_elements(By.CSS_SELECTOR, "a.hfpxzc, a[href*='/maps/place/'], div.Nv2PK a")
-                )
-                > 0
-            )
-        except TimeoutException:
+        if grid_mode:
+            cells = _generate_search_grid(anchor, limit)
+            amenity_term = amenity.replace("_", " ").strip()
             log(
-                "   ⚠️  No place links rendered after 10s — "
-                "falling back to card titles",
-                "warn",
+                f"🗺️  Auto Grid Search enabled (limit {limit} > 120): "
+                f"scanning {len(cells)} zone(s) across {area}...",
+                "info",
             )
-
-        panel = None
-        for sel in ["div[role='feed']", "div.m6QErb.DxyBCb", "div.m6QErb"]:
-            try:
-                panel = driver.find_element(By.CSS_SELECTOR, sel)
-                break
-            except Exception:
-                continue
-
-        if not panel:
-            # Single direct place result — no feed rendered.
-            direct = _direct_place_entry(driver)
-            if direct:
-                entries = [direct]
-                log(f"Direct place result found: {direct['name']}", "info")
-            else:
-                log("Results panel not found", "warn")
-                return []
-
-        # ── Step 2: Scroll and harvest cards ──────────────────────────────
-        if panel:
-            prev_count = 0
-            no_change_count = 0
-            NO_CHANGE_LIMIT = 3
-            # Raw results are heavily filtered, so scroll far past `limit`.
-            max_scrolls = min(40, max(10, limit))
-            scroll_attempts = 0
-            by_href: dict[str, dict] = {}
-            last_gated_count = -1
-            good_count = 0
-
-            while scroll_attempts < max_scrolls:
-                harvested = _harvest_cards(driver)
-
-                # An empty first pass usually means the cards are still
-                # painting, not that the area has nothing.
-                if not harvested and not by_href:
-                    time.sleep(2.0)
-                    harvested = _harvest_cards(driver)
-
-                for card in harvested:
-                    key = card.get("href") or card.get("name")
-                    if key and key not in by_href:
-                        by_href[key] = card
-
-                current_count = len(by_href)
-
-                # Re-evaluate gates only when new cards were actually harvested
-                if current_count != last_gated_count:
-                    good_count = len(
-                        _apply_gates(
-                            list(by_href.values()),
-                            amenity=amenity,
-                            area=area,
-                            anchor=anchor,
-                            radius_km=radius_km,
-                            strict_category=strict_category,
-                            limit=limit,
-                            log=None,
-                        )[0]
-                    )
-                    last_gated_count = current_count
-
-                log(
-                    f"   Collected {current_count} places "
-                    f"({good_count} usable)...",
-                    "normal",
+            for idx_cell, (c_lat, c_lng, zoom) in enumerate(cells, start=1):
+                cell_url = (
+                    f"https://www.google.com/maps/search/"
+                    f"{quote_plus(amenity_term)}/@{c_lat:.6f},{c_lng:.6f},{zoom}z"
                 )
-
-                if good_count >= limit:
-                    log("   ✅ Reached limit", "info")
-                    break
-
-                # Plenty of results, none of them inside the area: Google
-                # is looking somewhere else entirely. Scrolling further
-                # only collects more of the wrong city.
-                if good_count == 0 and current_count >= 20:
-                    log(
-                        f"   ⚠️  {current_count} places found, none inside "
-                        f"{area} — stopping early",
-                        "warn",
-                    )
-                    break
-
-                if current_count == prev_count:
-                    no_change_count += 1
-                    if no_change_count >= NO_CHANGE_LIMIT:
-                        log(
-                            f"   📄 No new results after {NO_CHANGE_LIMIT} "
-                            "scrolls — stopping",
-                            "info",
+                log(
+                    f"   🧭 Grid [{idx_cell}/{len(cells)}] @ {c_lat:.4f}, {c_lng:.4f} (zoom {zoom}z)",
+                    "info",
+                )
+                try:
+                    driver.get(cell_url)
+                    WebDriverWait(driver, 10).until(
+                        lambda d: (
+                            bool(d.find_elements(By.CSS_SELECTOR, "div[role='feed']"))
+                            or bool(d.find_elements(By.CSS_SELECTOR, "a.hfpxzc, a[href*='/maps/place/']"))
                         )
+                    )
+                except TimeoutException:
+                    continue
+                except Exception:
+                    continue
+
+                panel = None
+                for sel in ["div[role='feed']", "div.m6QErb.DxyBCb", "div.m6QErb"]:
+                    try:
+                        panel = driver.find_element(By.CSS_SELECTOR, sel)
+                        break
+                    except Exception:
+                        continue
+
+                if panel:
+                    good_so_far = _scroll_and_harvest(
+                        driver,
+                        panel,
+                        max_scrolls=14,
+                        limit=limit,
+                        amenity=amenity,
+                        area=area,
+                        anchor=anchor,
+                        radius_km=radius_km,
+                        strict_category=strict_category,
+                        log=log,
+                        by_href=by_href,
+                        stop_on_out_of_area=False,
+                    )
+                    if good_so_far >= limit:
+                        log(f"✅ Auto Grid reached target limit ({good_so_far}/{limit})", "success")
                         break
                 else:
-                    no_change_count = 0
-
-                prev_count = current_count
-
-                try:
-                    driver.execute_script(
-                        "arguments[0].scrollTop += 1000", panel
-                    )
-                    time.sleep(1.5)
-
-                    page_src = driver.page_source
-                    end_indicators = [
-                        "You've reached the end",
-                        "No more results",
-                        "नतीजे खत्म",
-                        "सभी नतीजे दिखाए",
-                        'role="img" aria-label="End',
-                        "section-no-result",
-                    ]
-                    if any(ind in page_src for ind in end_indicators):
-                        log("   📄 End of results detected", "info")
-                        break
-                except Exception:
-                    pass
-
-                scroll_attempts += 1
+                    direct = _direct_place_entry(driver)
+                    if direct:
+                        key = direct.get("href") or direct.get("name")
+                        if key and key not in by_href:
+                            by_href[key] = direct
 
             entries = list(by_href.values())
+        else:
+            query = _qualify_query(query, area, anchor, log)
+            search_url = _build_search_url(query, anchor)
+            driver.get(search_url)
+
+            try:
+                WebDriverWait(driver, 15).until(
+                    lambda d: (
+                        bool(d.find_elements(By.CSS_SELECTOR, "div[role='feed']"))
+                        or bool(
+                            d.find_elements(
+                                By.CSS_SELECTOR,
+                                "h1.DUwDvf, h1.fontHeadlineLarge",
+                            )
+                        )
+                    )
+                )
+            except TimeoutException:
+                log("Google Maps result panel timed out", "warn")
+                return []
+
+            if anchor is None:
+                v_lat, v_lng, v_source = _extract_coords(driver.current_url, allow_viewport_fallback=True)
+                if v_lat is not None and v_lng is not None:
+                    eff_radius = radius_km or DEFAULT_RADIUS_KM
+                    anchor = {
+                        "lat": v_lat,
+                        "lng": v_lng,
+                        "radius_km": eff_radius,
+                        "source": "google_viewport",
+                        "bbox": (
+                            v_lat - eff_radius / _KM_PER_DEGREE_LAT,
+                            v_lat + eff_radius / _KM_PER_DEGREE_LAT,
+                            v_lng - eff_radius / (_KM_PER_DEGREE_LAT * math.cos(math.radians(v_lat))),
+                            v_lng + eff_radius / (_KM_PER_DEGREE_LAT * math.cos(math.radians(v_lat))),
+                        ),
+                    }
+                    log(f"   📍 Fallback viewport anchor resolved from map ({v_lat:.4f}, {v_lng:.4f})", "info")
+
+            log("📄 Collecting places from results panel...", "info")
+
+            try:
+                WebDriverWait(driver, 10).until(
+                    lambda d: len(
+                        d.find_elements(By.CSS_SELECTOR, "a.hfpxzc, a[href*='/maps/place/'], div.Nv2PK a")
+                    )
+                    > 0
+                )
+            except TimeoutException:
+                log(
+                    "   ⚠️  No place links rendered after 10s — "
+                    "falling back to card titles",
+                    "warn",
+                )
+
+            panel = None
+            for sel in ["div[role='feed']", "div.m6QErb.DxyBCb", "div.m6QErb"]:
+                try:
+                    panel = driver.find_element(By.CSS_SELECTOR, sel)
+                    break
+                except Exception:
+                    continue
+
+            if not panel:
+                direct = _direct_place_entry(driver)
+                if direct:
+                    entries = [direct]
+                    log(f"Direct place result found: {direct['name']}", "info")
+                else:
+                    log("Results panel not found", "warn")
+                    return []
+
+            if panel:
+                max_scrolls = min(40, max(10, limit))
+                _scroll_and_harvest(
+                    driver,
+                    panel,
+                    max_scrolls=max_scrolls,
+                    limit=limit,
+                    amenity=amenity,
+                    area=area,
+                    anchor=anchor,
+                    radius_km=radius_km,
+                    strict_category=strict_category,
+                    log=log,
+                    by_href=by_href,
+                    stop_on_out_of_area=True,
+                )
+                entries = list(by_href.values())
 
         log(f"   📋 Total raw places collected: {len(entries)}", "info")
 
@@ -826,7 +912,7 @@ def _selenium_search(
 
         # ── Step 4: Optional detail pass (address / phone / hours) ────────
         job_start = time.time()
-        MAX_JOB_TIME = 600
+        MAX_JOB_TIME = 180 if (grid_mode and len(kept) > 300) else 600
         unconfirmed_kept: list[str] = []
 
         for entry in kept:
@@ -1875,6 +1961,64 @@ def _outside_area(
     return distance > radius_km, distance, "radius"
 
 
+def _generate_search_grid(anchor: dict, limit: int) -> list[tuple[float, float, int]]:
+    """
+    Divide an area's bounding box/polygon into overlapping (lat, lng, zoom)
+    grid cells so Google Maps searches exceeding its ~120 single-query cap
+    can collect hundreds or thousands of unique POIs across the whole area.
+    """
+    bbox = anchor.get("bbox")
+    radius_km = float(anchor.get("radius_km") or DEFAULT_RADIUS_KM)
+
+    if bbox:
+        south, north, west, east = bbox
+    else:
+        c_lat = float(anchor["lat"])
+        c_lng = float(anchor["lng"])
+        d_lat = radius_km / _KM_PER_DEGREE_LAT
+        d_lng = radius_km / max(1e-6, _KM_PER_DEGREE_LAT * math.cos(math.radians(c_lat)))
+        south, north = c_lat - d_lat, c_lat + d_lat
+        west, east = c_lng - d_lng, c_lng + d_lng
+
+    span_ns = max(1.0, _haversine_km(south, west, north, west))
+    span_ew = max(1.0, _haversine_km(south, west, south, east))
+
+    # Each Google Maps cell returns ~60-100 usable unique places after overlap
+    target_cells = min(100, max(4, math.ceil(limit / 70)))
+    aspect = span_ew / max(0.5, span_ns)
+    rows = max(2, min(10, round(math.sqrt(target_cells / max(0.25, aspect)))))
+    cols = max(2, min(10, math.ceil(target_cells / rows)))
+
+    cell_km = max(span_ns / rows, span_ew / cols)
+    zoom = 15 if cell_km <= 2.5 else (14 if cell_km <= 7.0 else (13 if cell_km <= 16.0 else 12))
+
+    lat_step = (north - south) / rows
+    lng_step = (east - west) / cols
+
+    cells: list[tuple[float, float, int]] = []
+    for r in range(rows):
+        c_lat = south + (r + 0.5) * lat_step
+        for c in range(cols):
+            c_lng = west + (c + 0.5) * lng_step
+            is_out, _, _ = _outside_area(anchor, c_lat, c_lng, radius_km)
+            if not is_out:
+                cells.append((round(c_lat, 6), round(c_lng, 6), zoom))
+
+    # Fallback if polygon filtering dropped all cell centers (tiny/narrow shape)
+    if not cells:
+        for r in range(rows):
+            c_lat = south + (r + 0.5) * lat_step
+            for c in range(cols):
+                c_lng = west + (c + 0.5) * lng_step
+                cells.append((round(c_lat, 6), round(c_lng, 6), zoom))
+
+    # Search from area center outward so primary hubs appear first
+    anchor_lat = float(anchor["lat"])
+    anchor_lng = float(anchor["lng"])
+    cells.sort(key=lambda pt: _haversine_km(anchor_lat, anchor_lng, pt[0], pt[1]))
+    return cells
+
+
 NAME_MATCH_RATIO = 0.85
 
 # Words that appear in half the listings in a category and therefore carry
@@ -2032,16 +2176,17 @@ def _qualified_place_name(display_name, area: str) -> str:
     if not parts:
         return area
 
+    # Capture the state/region before sorting so an inner locality never becomes parts[-1].
+    orig_state = parts[-1] if len(parts) >= 2 else ""
+
     # Prioritize the search area itself as the lead term
     parts.sort(key=lambda p: (_normalise(area) == _normalise(p), _normalise(area) in _normalise(p)), reverse=True)
 
     keep = [parts[0]]
 
-    # The last part is normally the state/region, which is the strongest single disambiguator
-    if len(parts) >= 2:
-        state = parts[-1]
-        if _normalise(state) != _normalise(keep[0]):
-            keep.append(state)
+    # Append the state/region when it adds disambiguation beyond the lead term
+    if orig_state and _normalise(orig_state) != _normalise(keep[0]):
+        keep.append(orig_state)
 
     return ", ".join(keep)
 
@@ -2363,7 +2508,8 @@ CATEGORY_SYNONYMS = {
     "bank": ("bank",),
     "police": ("police", "police station"),
     "fire_station": ("fire station", "fire department"),
-    "post_office": ("post office", "courier"),
+    "post_office": ("post office", "speed post", "india post", "postal service", "courier"),
+    "speed_post": ("speed post", "post office", "india post", "postal service", "courier"),
     "cinema": (
         "cinema", "movie theater", "movie theatre", "multiplex",
         "film", "theater", "theatre",
@@ -3292,6 +3438,11 @@ def _overpass_search(amenity: str, area: str,
         extra_clauses = """
   node["amenity"="place_of_worship"](area.searchArea);
   way["amenity"="place_of_worship"](area.searchArea);
+"""
+    elif amenity == "speed_post":
+        extra_clauses = """
+  node["amenity"="post_office"](area.searchArea);
+  way["amenity"="post_office"](area.searchArea);
 """
 
     if area_id:

@@ -2057,7 +2057,7 @@ class StartupLockDialog:
 
             # License key needs initial server connection to bind HWID
             self.err_lbl.config(
-                text="⚠️ License server unreachable.\nEnsure device has an active internet connection, or enter Master Passcode (Jarvis2026! / Vareen2608).",
+                text="⚠️ License server unreachable.\nEnsure device has an active internet connection, or enter the offline Master Passcode configured by the owner.",
                 fg=RED
             )
             self.submit_btn.config(text="⚡ Verify & Unlock Studio", state="normal")
@@ -4896,18 +4896,18 @@ class JarvisApp:
         c_card.pack(fill="x", pady=(0, 16))
         tk.Label(c_card, text="🔢  Result Limit",
                  font=FONT_LABEL, bg=BG_CARD, fg=TEXT_WHITE).pack(anchor="w")
-        tk.Label(c_card, text="Max number of results to fetch",
+        tk.Label(c_card, text="Max results to fetch (>120 auto-enables Grid Search)",
                  font=FONT_SUB, bg=BG_CARD, fg=TEXT_GRAY).pack(anchor="w", pady=(2, 10))
         self.amt_limit_var = tk.StringVar(value="50")
         limit_row = tk.Frame(c_card, bg=BG_CARD)
         limit_row.pack(fill="x")
         tk.Entry(limit_row, textvariable=self.amt_limit_var, font=FONT_NORMAL,
                  bg=BG_INPUT, fg=TEXT_WHITE, insertbackground=TEXT_WHITE,
-                 relief="flat", bd=0, width=8).pack(side="left", ipady=7, padx=(0, 10))
-        for val in ["20", "50", "100", "200"]:
+                 relief="flat", bd=0, width=8).pack(side="left", ipady=7, padx=(0, 8))
+        for val in ["50", "100", "200", "500", "1000"]:
             tk.Button(limit_row, text=val, font=FONT_SMALL, bg=BG_INPUT,
-                      fg=TEXT_GRAY, relief="flat", cursor="hand2", padx=10, pady=5,
-                      command=lambda v=val: self.amt_limit_var.set(v)).pack(side="left", padx=3)
+                      fg=TEXT_GRAY, relief="flat", cursor="hand2", padx=8, pady=5,
+                      command=lambda v=val: self.amt_limit_var.set(v)).pack(side="left", padx=2)
 
         # Browser Visibility Mode (Headless Toggle)
         amt_mode_row = tk.Frame(c_card, bg=BG_CARD)

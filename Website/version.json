@@ -1,14 +1,15 @@
 {
   "latest_version": "1.1.0",
   "release_name": "Jarvis Maps AI — Professional Windows Edition",
-  "release_date": "2026-12-04",
+  "release_date": "2026-12-10",
   "download_url": "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe",
+  "sha256": "ac46381cfa813939fa7e94f358e3f901b53812426ede989489f5ccc06ca062e5",
   "changelog": [
-    "New Route Distance tab with Hybrid OSRM + Google Maps routing and Driving/Two-Wheeler/Walking modes",
-    "Full History SQLite integration for Route Distance results alongside Amenities, Boundaries, and Bulk Jobs",
-    "Added tourist_point, tourist_attraction, forest_area, wildlife_sanctuary, and viewpoint amenity categories",
-    "Hardware-bound license security with offline dual-passcode & enterprise grace support",
-    "Lightweight portable Windows installer with bundled SSL certificates, pyproj, shapely, and Edge/Chrome fallback"
+    "In-app 1-click Auto-Updater with live download progress & silent upgrade",
+    "Auto Grid Search (limit > 120) in Amenity Finder & Bulk Runner + Delhi boundary fix",
+    "New Route Distance tab (Hybrid OSRM + Google Maps + History SQLite integration)",
+    "Added speed_post, madarsa, mandir, dargah, sulabh_shochalaya, public_toilets, public_urinal, public_drinking_water, pocket, tourist_point, forest_area, and wildlife_sanctuary",
+    "Portable Windows installer with bundled SSL certificates, pyproj, shapely, and Edge/Chrome fallback"
   ],
   "critical": false
 }
