@@ -30,6 +30,18 @@ models/*.ckpt
 *.sqlite
 *.sqlite3
 
+# Secrets, License Databases, Backups & Test State
+server/config/
+server/license_db.json
+server/backups/
+tests/licensing_test_env/
+*.key
+*.pem
+*.env
+production.env
+.jarvis_license.vault
+.server_cache
+
 # Binaries, Installers & Archives
 *.exe
 *.zip

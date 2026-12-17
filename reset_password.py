@@ -31,9 +31,9 @@ def main():
     choice = input("\nEnter choice [1/2/3/4]: ").strip()
 
     if choice == "1":
-        new_pwd = getpass.getpass("Enter new password (min 3 chars): ").strip()
-        if len(new_pwd) < 3:
-            print("[ERROR] Password must be at least 3 characters long.")
+        new_pwd = getpass.getpass("Enter new password (min 8 chars): ").strip()
+        if len(new_pwd) < 8:
+            print("[ERROR] Password must be at least 8 characters long.")
             return
         confirm_pwd = getpass.getpass("Confirm new password: ").strip()
         if new_pwd != confirm_pwd:
@@ -53,9 +53,9 @@ def main():
             print("[ERROR] Failed to clear password.")
 
     elif choice == "3":
-        new_key = getpass.getpass("Enter new confidential Owner Recovery Key (min 4 chars): ").strip()
-        if len(new_key) < 4:
-            print("[ERROR] Owner Recovery Key must be at least 4 characters long.")
+        new_key = getpass.getpass("Enter new confidential Owner Recovery Key (min 12 chars): ").strip()
+        if len(new_key) < 12:
+            print("[ERROR] Owner Recovery Key must be at least 12 characters long.")
             return
         confirm_key = getpass.getpass("Confirm new Owner Recovery Key: ").strip()
         if new_key != confirm_key:

@@ -2160,7 +2160,7 @@ def _qualified_place_name(display_name, area: str) -> str:
         if part.strip()
     ]
 
-    # Drop the country and any postcode; they add no disambiguation.
+    # Drop the country and any postcode;     they add no disambiguation.
     parts = [
         part for part in parts
         if part.lower() != "india" and not part.replace(" ", "").isdigit()
@@ -3711,6 +3711,10 @@ def save_amenities_to_excel(
         "Run ID" if column == "run_id" else column.replace("_", " ").title()
         for column in columns
     ]
+
+    from utils.export_security import sanitize_dataframe_for_export
+
+    dataframe = sanitize_dataframe_for_export(dataframe)
 
     with pd.ExcelWriter(
         output_file,

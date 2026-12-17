@@ -632,13 +632,15 @@ def _build_export_dataframe(rows: list[dict]) -> pd.DataFrame:
 
 
 def export_results_to_excel(rows: list[dict], filepath: str) -> str:
-    df = _build_export_dataframe(rows)
+    from utils.export_security import sanitize_dataframe_for_export
+    df = sanitize_dataframe_for_export(_build_export_dataframe(rows))
     df.to_excel(filepath, index=False, engine="openpyxl")
     return filepath
 
 
 def export_results_to_csv(rows: list[dict], filepath: str) -> str:
-    df = _build_export_dataframe(rows)
+    from utils.export_security import sanitize_dataframe_for_export
+    df = sanitize_dataframe_for_export(_build_export_dataframe(rows))
     df.to_csv(filepath, index=False, encoding="utf-8-sig")
     return filepath
 

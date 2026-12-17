@@ -919,7 +919,7 @@
 
               <form id="passcode-update-form" onsubmit="handleUpdatePasscode(event)">
                 <div class="form-group">
-                  <label class="form-label" for="current-passcode-display">Current Active Passcode</label>
+                  <label class="form-label" for="current-passcode-display">Current Passcode Status</label>
                   <div style="display: flex; gap: 8px;">
                     <input type="text" id="current-passcode-display" class="form-input" style="font-family: var(--font-mono); background: rgba(0,0,0,0.3);" readonly value="Loading...">
                     <button type="button" class="action-mini-btn" onclick="togglePasscodeVisibility()" id="btn-toggle-passcode" title="Toggle Show/Hide">
@@ -930,9 +930,9 @@
 
                 <div class="form-group">
                   <label class="form-label" for="new-passcode-input">New Master Passcode</label>
-                  <input type="text" id="new-passcode-input" class="form-input" placeholder="e.g. JarvisSupreme2026! or custom secret" required autocomplete="off">
+                  <input type="text" id="new-passcode-input" class="form-input" placeholder="Minimum 8 characters (strong secret)" required autocomplete="off">
                   <div style="font-size: 0.76rem; color: var(--text-subtle); margin-top: 6px;">
-                    Must be at least 4 characters. Takes effect immediately.
+                    Must be at least 8 characters. Takes effect immediately.
                   </div>
                 </div>
 
@@ -954,11 +954,11 @@
               <div style="display: flex; flex-direction: column; gap: 14px; font-size: 0.85rem; color: var(--text-muted);">
                 <div>
                   <strong style="color: #fff;">Zero Hardcoding:</strong>
-                  The passcode is stored and verified dynamically via the license server database (`license_db.json`).
+                  The passcode is stored and verified dynamically as a salted PBKDF2 hash in the server SQLite database.
                 </div>
                 <div>
                   <strong style="color: #fff;">Automated Lockout:</strong>
-                  3 consecutive failed passcode attempts will permanently blacklist both the remote IP and the client device HWID.
+                  3 consecutive failed attempts trigger an automatic 15-minute IP &amp; HWID security cooldown.
                 </div>
                 <div>
                   <strong style="color: #fff;">Audit Trail:</strong>
@@ -1043,7 +1043,7 @@
     let adminSecret = sessionStorage.getItem("JARVIS_ADMIN_KEY") || "";
     const defaultServerUrl = "https://jarvis-maps-ai.onrender.com";
     let serverBaseUrl = sessionStorage.getItem("JARVIS_SERVER_URL") || defaultServerUrl;
-    let currentMasterPasscode = "";
+    let passcodeSource = "none";
     let isPasscodeMasked = true;
     let allLicenses = [];
 
@@ -1058,6 +1058,16 @@
       sessionStorage.setItem("JARVIS_ACTIVE_TAB", tabId);
     }
 
+    // HTML Escaping Utility (Prevents Stored/Reflected XSS)
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     // Toast Notification Utility
     function showToast(msg, type = "info") {
       const shelf = document.getElementById("toast-shelf");
@@ -1066,7 +1076,7 @@
       toast.innerHTML = `
         <div style="display:flex; align-items:center; gap:8px;">
           <span>${type === 'success' ? '✓' : type === 'error' ? '✕' : 'ℹ'}</span>
-          <span>${msg}</span>
+          <span>${escapeHtml(msg)}</span>
         </div>
       `;
       shelf.appendChild(toast);
@@ -1082,6 +1092,27 @@
       
       const savedTab = sessionStorage.getItem("JARVIS_ACTIVE_TAB") || "tab-generator";
       switchTab(savedTab);
+
+      // Delegated click handlers (prevents inline-handler XSS)
+      document.getElementById("licenses-table-body").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-action]");
+        if (!btn) return;
+        const action = btn.dataset.action;
+        const key = btn.dataset.key || "";
+        if (action === "copy") copyText(key);
+        else if (action === "revoke") revokeKey(key);
+        else if (action === "reactivate") reactivateKey(key);
+        else if (action === "reset-hwid") resetHwid(key);
+        else if (action === "delete") deleteKey(key);
+      });
+
+      const handleBlockedClick = (e) => {
+        const btn = e.target.closest("[data-action='unblock']");
+        if (!btn) return;
+        unblockEntity(btn.dataset.type, btn.dataset.entity);
+      };
+      document.getElementById("blocked-ips-list").addEventListener("click", handleBlockedClick);
+      document.getElementById("blocked-hwids-list").addEventListener("click", handleBlockedClick);
 
       if (adminSecret) {
         document.getElementById("admin-secret-input").value = adminSecret;
@@ -1167,7 +1198,7 @@
 
     // Render Dashboard Data
     function renderDashboard(data) {
-      currentMasterPasscode = data.master_passcode || "Jarvis2026!";
+      passcodeSource = data.master_passcode_source || "none";
       updatePasscodeDisplay();
 
       // Top counters
@@ -1215,7 +1246,7 @@
       renderBlockedEntities(ipsArray, hwidsArray);
 
       // Audit logs
-      renderAuditLogs(data.recent_logs || []);
+      renderAuditLogs(data.audit_logs || data.recent_logs || []);
     }
 
     // Refresh Dashboard Data
@@ -1251,19 +1282,19 @@
     }
 
     function updatePasscodeDisplay() {
+      // The server never sends the passcode itself; show only whether/where it is set.
       const displayElem = document.getElementById("current-passcode-display");
       const statElem = document.getElementById("stat-passcode");
       const btn = document.getElementById("btn-toggle-passcode");
-
-      if (isPasscodeMasked) {
-        displayElem.value = "••••••••";
-        statElem.innerText = "••••••••";
-        btn.innerText = "👁️ View";
-      } else {
-        displayElem.value = currentMasterPasscode;
-        statElem.innerText = currentMasterPasscode;
-        btn.innerText = "🔒 Hide";
-      }
+      const labels = {
+        database: "Set (stored in server database)",
+        env: "Set (pinned by server environment variable)",
+        none: "Not set — master passcode login disabled"
+      };
+      const label = labels[passcodeSource] || labels.none;
+      displayElem.value = label;
+      statElem.innerText = passcodeSource === "none" ? "Not set" : "Set";
+      if (btn) btn.style.display = "none";
     }
 
     // Update Master Passcode
@@ -1289,8 +1320,7 @@
 
         const result = await resp.json();
         if (resp.ok && (result.success || result.status === "success")) {
-          currentMasterPasscode = newPasscode;
-          isPasscodeMasked = false;
+          passcodeSource = "database";
           updatePasscodeDisplay();
           document.getElementById("new-passcode-input").value = "";
           showToast("Master Passcode successfully updated!", "success");
@@ -1399,7 +1429,7 @@ ${clientNote ? 'Client / Order Ref: ' + clientNote : ''}
 --------------------------------------------------
 
 How to Activate:
-1. Download Jarvis Maps AI from our website: http://localhost:8080/#download
+1. Download Jarvis Maps AI from our website: https://jarvis-maps-ai.vercel.app/#download
 2. Launch the application on your Windows 10/11 computer.
 3. When prompted, enter your License Key (${k.license_key}).
 4. Enjoy high-performance spatial intelligence!
@@ -1441,22 +1471,24 @@ Need support? Reach out directly via our official portal.`;
           ? `<span class="badge-status badge-expired">Expired</span>`
           : `<span class="badge-status badge-active">Active</span>`;
 
-        const expiryDisplay = l.expires_at ? new Date(l.expires_at).toLocaleDateString() : `<span style="color:#34d399; font-weight:600;">★ Lifetime</span>`;
+        const expiryDisplay = l.expires_at ? escapeHtml(new Date(l.expires_at).toLocaleDateString()) : `<span style="color:#34d399; font-weight:600;">★ Lifetime</span>`;
         const boundCount = (l.bound_hwids || []).length;
-        const deviceLimit = l.max_devices || l.device_limit || 1;
-        const durationDisplay = l.duration_display || l.preset || "Custom";
-        const clientDisplay = l.notes || l.client_name || "—";
+        const deviceLimit = parseInt(l.max_devices || l.device_limit || 1, 10) || 1;
+        const safeKey = escapeHtml(l.key);
+        const safeTier = escapeHtml(l.tier || "Pro");
+        const durationDisplay = escapeHtml(l.duration_display || l.preset || "Custom");
+        const clientDisplay = escapeHtml(l.notes || l.client_name || "—");
 
         return `
           <tr>
             <td>
               <div style="display:flex; align-items:center; gap:6px;">
-                <code style="font-family:var(--font-mono); font-weight:600; color:var(--cyan-light);">${l.key}</code>
-                <button class="action-mini-btn" style="padding: 2px 6px; font-size: 0.7rem;" onclick="copyText('${l.key}')" title="Copy Key">📋</button>
+                <code style="font-family:var(--font-mono); font-weight:600; color:var(--cyan-light);">${safeKey}</code>
+                <button class="action-mini-btn" style="padding: 2px 6px; font-size: 0.7rem;" data-action="copy" data-key="${safeKey}" title="Copy Key">📋</button>
               </div>
             </td>
             <td>
-              <strong>${l.tier || 'Pro'}</strong>
+              <strong>${safeTier}</strong>
               <div style="font-size:0.75rem; color:var(--text-subtle);">${durationDisplay}</div>
             </td>
             <td>
@@ -1470,12 +1502,12 @@ Need support? Reach out directly via our official portal.`;
             <td style="text-align: right;">
               <div class="action-btn-group" style="justify-content: flex-end;">
                 ${isActive ? `
-                  <button class="action-mini-btn btn-warn" onclick="revokeKey('${l.key}')" title="Revoke access">Revoke</button>
+                  <button class="action-mini-btn btn-warn" data-action="revoke" data-key="${safeKey}" title="Revoke access">Revoke</button>
                 ` : `
-                  <button class="action-mini-btn" style="color:#34d399;" onclick="reactivateKey('${l.key}')" title="Reactivate key">Reactivate</button>
+                  <button class="action-mini-btn" style="color:#34d399;" data-action="reactivate" data-key="${safeKey}" title="Reactivate key">Reactivate</button>
                 `}
-                <button class="action-mini-btn" onclick="resetHwid('${l.key}')" title="Unbind all machines">Reset HWID</button>
-                <button class="action-mini-btn btn-danger" onclick="deleteKey('${l.key}')" title="Permanently delete">Delete</button>
+                <button class="action-mini-btn" data-action="reset-hwid" data-key="${safeKey}" title="Unbind all machines">Reset HWID</button>
+                <button class="action-mini-btn btn-danger" data-action="delete" data-key="${safeKey}" title="Permanently delete">Delete</button>
               </div>
             </td>
           </tr>
@@ -1517,7 +1549,7 @@ Need support? Reach out directly via our official portal.`;
         const resp = await fetch(`${serverBaseUrl}/api/admin/revoke-key`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Admin-Key": adminSecret },
-          body: JSON.stringify({ license_key: key })
+          body: JSON.stringify({ key })
         });
         const res = await resp.json();
         if (resp.ok && (res.status === 'revoked' || res.success)) {
@@ -1536,7 +1568,7 @@ Need support? Reach out directly via our official portal.`;
         const resp = await fetch(`${serverBaseUrl}/api/admin/reactivate-key`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Admin-Key": adminSecret },
-          body: JSON.stringify({ license_key: key })
+          body: JSON.stringify({ key })
         });
         const res = await resp.json();
         if (resp.ok && (res.status === 'active' || res.success)) {
@@ -1556,7 +1588,7 @@ Need support? Reach out directly via our official portal.`;
         const resp = await fetch(`${serverBaseUrl}/api/admin/reset-hwid`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Admin-Key": adminSecret },
-          body: JSON.stringify({ license_key: key })
+          body: JSON.stringify({ key })
         });
         const res = await resp.json();
         if (resp.ok && (res.status === 'reset' || res.success)) {
@@ -1576,7 +1608,7 @@ Need support? Reach out directly via our official portal.`;
         const resp = await fetch(`${serverBaseUrl}/api/admin/delete-key`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Admin-Key": adminSecret },
-          body: JSON.stringify({ license_key: key })
+          body: JSON.stringify({ key })
         });
         const res = await resp.json();
         if (resp.ok && (res.status === 'deleted' || res.success)) {
@@ -1601,23 +1633,30 @@ Need support? Reach out directly via our official portal.`;
       if (ipsList.length === 0) {
         ipContainer.innerHTML = `<span style="color:var(--text-muted); font-size:0.8rem;">No IPs currently blacklisted.</span>`;
       } else {
-        ipContainer.innerHTML = ipsList.map(ip => `
-          <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:8px 12px; border-radius:6px; margin-bottom:6px;">
-            <code style="color:#fb7185; font-size:0.84rem;">${ip}</code>
-            <button class="action-mini-btn" onclick="unblockEntity('ip', '${ip}')" style="padding:3px 10px; font-size:0.72rem;">Unblock</button>
-          </div>
-        `).join("");
+        ipContainer.innerHTML = ipsList.map(ip => {
+          const safeIp = escapeHtml(ip);
+          return `
+            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:8px 12px; border-radius:6px; margin-bottom:6px;">
+              <code style="color:#fb7185; font-size:0.84rem;">${safeIp}</code>
+              <button class="action-mini-btn" data-action="unblock" data-type="ip" data-entity="${safeIp}" style="padding:3px 10px; font-size:0.72rem;">Unblock</button>
+            </div>
+          `;
+        }).join("");
       }
 
       if (hwidsList.length === 0) {
         hwidContainer.innerHTML = `<span style="color:var(--text-muted); font-size:0.8rem;">No Hardware IDs currently blacklisted.</span>`;
       } else {
-        hwidContainer.innerHTML = hwidsList.map(hwid => `
-          <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:8px 12px; border-radius:6px; margin-bottom:6px;">
-            <code style="color:#fb7185; font-size:0.84rem;">${hwid.substring(0, 20)}...</code>
-            <button class="action-mini-btn" onclick="unblockEntity('hwid', '${hwid}')" style="padding:3px 10px; font-size:0.72rem;">Unblock</button>
-          </div>
-        `).join("");
+        hwidContainer.innerHTML = hwidsList.map(hwid => {
+          const safeHwid = escapeHtml(hwid);
+          const safePreview = escapeHtml(String(hwid).substring(0, 20));
+          return `
+            <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:8px 12px; border-radius:6px; margin-bottom:6px;">
+              <code style="color:#fb7185; font-size:0.84rem;">${safePreview}...</code>
+              <button class="action-mini-btn" data-action="unblock" data-type="hwid" data-entity="${safeHwid}" style="padding:3px 10px; font-size:0.72rem;">Unblock</button>
+            </div>
+          `;
+        }).join("");
       }
     }
 
@@ -1651,12 +1690,15 @@ Need support? Reach out directly via our official portal.`;
         return;
       }
 
-      container.innerHTML = list.slice().reverse().map(l => {
-        const timeStr = l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : "[now]";
+      container.innerHTML = list.map(l => {
+        const timeStr = escapeHtml(l.timestamp ? new Date(l.timestamp).toLocaleString() : "[now]");
+        const safeEvent = escapeHtml(l.event || "INFO");
+        const safeIp = l.ip ? ` <span style="color:#94a3b8;">(${escapeHtml(l.ip)})</span>` : "";
+        const safeDetails = escapeHtml(l.details || "");
         return `
           <div class="log-entry">
             <span class="log-time">${timeStr}</span>
-            <span><strong style="color:#38bdf8;">[${l.event || 'INFO'}]</strong> ${l.details || ''}</span>
+            <span><strong style="color:#38bdf8;">[${safeEvent}]</strong>${safeIp} ${safeDetails}</span>
           </div>
         `;
       }).join("");

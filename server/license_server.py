@@ -3,7 +3,8 @@ server/license_server.py
 ------------------------
 Production-ready Cloud License & Security Gateway for Jarvis Maps AI.
 Backed by persistent SQLite storage, transactional ACID integrity,
-rolling online backups, trusted-proxy header validation, and brute-force rate-limiting.
+Ed25519 signed license certificates, validated proxy IP extraction,
+dual IP+HWID brute-force rate-limiting, and concurrent ThreadingHTTPServer.
 """
 
 import os
@@ -18,144 +19,321 @@ for _p in (_REPO_ROOT, _CURRENT_DIR):
 
 import json
 import time
+import hashlib
 import secrets
 import logging
+import ipaddress
 import threading
-from datetime import datetime, timedelta
-from http.server import HTTPServer, BaseHTTPRequestHandler
 import urllib.parse
+from datetime import datetime, timedelta
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 try:
     from server.db import (
         get_db_connection,
         init_schema,
         migrate_from_json_if_needed,
-        backup_sqlite_database
+        backup_sqlite_database,
+        redact_audit_details,
     )
-    from server.config import get_admin_secret_key
+    from server.config import (
+        get_db_file,
+        get_backups_dir,
+        get_legacy_json_file,
+        get_admin_secret_key,
+        get_master_passcode_override,
+        get_signing_private_key,
+        get_signing_public_key_b64,
+        hash_secret,
+        verify_secret,
+        is_leaked_passcode,
+        is_proxy_trusted,
+        sign_license_payload,
+    )
 except ImportError:
     from db import (
         get_db_connection,
         init_schema,
         migrate_from_json_if_needed,
-        backup_sqlite_database
+        backup_sqlite_database,
+        redact_audit_details,
     )
-    from config import get_admin_secret_key
+    from config import (
+        get_db_file,
+        get_backups_dir,
+        get_legacy_json_file,
+        get_admin_secret_key,
+        get_master_passcode_override,
+        get_signing_private_key,
+        get_signing_public_key_b64,
+        hash_secret,
+        verify_secret,
+        is_leaked_passcode,
+        is_proxy_trusted,
+        sign_license_payload,
+    )
 
 # Logging Configuration
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("JarvisLicenseServer")
 
-# Paths & Database
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(SERVER_DIR, "licenses.db")
-LEGACY_JSON_FILE = os.path.join(SERVER_DIR, "license_db.json")
-BACKUPS_DIR = os.path.join(SERVER_DIR, "backups")
+WEBSITE_DIR = os.path.join(_REPO_ROOT, "Website")
 
-# In-memory synchronization lock
+# Synchronization locks
 db_lock = threading.Lock()
+admin_rate_lock = threading.Lock()
 
 # Rate limiting storage: { ip: [timestamp, timestamp, ...] }
-admin_failed_attempts = {}
+admin_failed_attempts: dict[str, list[float]] = {}
 ADMIN_MAX_FAILURES = 5
 ADMIN_LOCKOUT_MINUTES = 15
+
+MAX_BODY_BYTES = 65_536
+REQUEST_TIMEOUT_SECONDS = 15.0
+AUTH_LOCKOUT_MINUTES = 15
+AUTH_MAX_FAILURES = 3
+DEFAULT_OFFLINE_LEASE_DAYS = 14
+
+
+def get_offline_lease_days() -> int:
+    """Returns bounded offline certificate lease duration (1..30 days, default 14)."""
+    raw = os.getenv("JARVIS_OFFLINE_LEASE_DAYS", str(DEFAULT_OFFLINE_LEASE_DAYS)).strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        days = DEFAULT_OFFLINE_LEASE_DAYS
+    return max(1, min(days, 30))
+
+
+def build_signed_auth_payload(
+    *,
+    key_id: str,
+    hwid: str,
+    tier: str,
+    expires_at: str | None,
+    nonce: str,
+    client_ip: str,
+) -> dict:
+    """Builds a signed license authorization response with a bounded offline lease."""
+    now_dt = datetime.utcnow()
+    now_iso = now_dt.isoformat()
+    lease_dt = now_dt + timedelta(days=get_offline_lease_days())
+    if expires_at:
+        try:
+            lic_exp_dt = datetime.fromisoformat(expires_at)
+            if lic_exp_dt < lease_dt:
+                lease_dt = lic_exp_dt
+        except ValueError:
+            pass
+    cert = {
+        "key_id": key_id,
+        "hwid": hwid,
+        "tier": tier,
+        "expires_at": expires_at,
+        "issued_at": now_iso,
+        "offline_valid_until": lease_dt.isoformat(),
+        "nonce": nonce,
+    }
+    return {
+        "status": "authorized",
+        "ip": client_ip,
+        "hwid": hwid,
+        "tier": tier,
+        "expires_at": expires_at,
+        "offline_valid_until": cert["offline_valid_until"],
+        "token": secrets.token_hex(24),
+        "server_time": now_iso,
+        "certificate": cert,
+        "signature": sign_license_payload(cert),
+    }
+
+# Explicit allowlist of public static assets (never serve server/ internals)
+_PUBLIC_STATIC_ALLOWLIST = {
+    "/": ("admin.html", "text/html; charset=utf-8"),
+    "/admin": ("admin.html", "text/html; charset=utf-8"),
+    "/admin.html": ("admin.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/Jarvis Map AI.png": ("Jarvis Map AI.png", "image/png"),
+}
 
 
 def get_db():
     """Returns a connection to the server's SQLite database."""
-    return get_db_connection(DB_FILE)
+    return get_db_connection(get_db_file())
 
 
 def init_database():
-    """Initializes schema and runs restart-safe migration from legacy JSON if needed."""
+    """Initializes schema, signing keys, and runs restart-safe migration if needed."""
+    get_signing_private_key()
     conn = get_db()
     try:
         init_schema(conn)
-        migrate_from_json_if_needed(conn, LEGACY_JSON_FILE)
-        # Run startup backup
-        backup_sqlite_database(conn, BACKUPS_DIR)
+        migrate_from_json_if_needed(conn, get_legacy_json_file())
+        backup_sqlite_database(conn, get_backups_dir())
     finally:
         conn.close()
+
+
+def get_master_passcode_status(conn) -> tuple[str, str]:
+    """
+    Returns (source, secret_or_hash) for the master passcode.
+    source is 'env', 'database', or 'none'.
+    """
+    override = get_master_passcode_override()
+    if override:
+        return "env", override
+    row = conn.execute("SELECT value FROM app_config WHERE key = 'master_passcode_hash'").fetchone()
+    if row and str(row["value"]).strip():
+        return "database", str(row["value"]).strip()
+    return "none", ""
+
+
+def verify_server_master_passcode(conn, candidate: str) -> bool:
+    """Verifies candidate against env override or PBKDF2-hashed DB passcode."""
+    if not candidate:
+        return False
+    source, stored = get_master_passcode_status(conn)
+    if source == "env":
+        return secure_equals(candidate, stored)
+    if source == "database":
+        return verify_secret(candidate, stored)
+    return False
+
+
+def secure_equals(a: str, b: str) -> bool:
+    """Constant-time string comparison."""
+    return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _validate_ip(raw: str) -> str | None:
+    """Returns normalized IP string if valid IPv4/IPv6, else None."""
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate or len(candidate) > 64:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
 
 
 def add_audit_log(event_type: str, ip: str, hwid: str, details: str, conn):
     """Appends an event to the security audit trail."""
     try:
-        conn.execute("""
+        conn.execute(
+            """
             INSERT INTO audit_logs (timestamp, event, ip, hwid, details)
             VALUES (?, ?, ?, ?, ?)
-        """, (datetime.utcnow().isoformat(), event_type, ip, hwid, details))
+            """,
+            (datetime.utcnow().isoformat(), event_type, ip, hwid, redact_audit_details(details)),
+        )
     except Exception as e:
         logger.error("Failed to write audit log: %s", e)
 
 
 def is_admin_rate_limited(ip: str) -> tuple[bool, int]:
-    """
-    Checks if an IP is temporarily locked out from admin endpoints.
-    Returns (is_limited, remaining_seconds).
-    """
+    """Thread-safe check if an IP is temporarily locked out from admin endpoints."""
     now = time.time()
-    attempts = admin_failed_attempts.get(ip, [])
-    # Filter attempts within lockout window
     cutoff = now - (ADMIN_LOCKOUT_MINUTES * 60)
-    valid_attempts = [t for t in attempts if t > cutoff]
-    admin_failed_attempts[ip] = valid_attempts
-
-    if len(valid_attempts) >= ADMIN_MAX_FAILURES:
-        oldest = min(valid_attempts)
-        remaining = int((oldest + (ADMIN_LOCKOUT_MINUTES * 60)) - now)
-        return True, max(remaining, 1)
-    return False, 0
+    with admin_rate_lock:
+        attempts = admin_failed_attempts.get(ip, [])
+        valid_attempts = [t for t in attempts if t > cutoff]
+        admin_failed_attempts[ip] = valid_attempts
+        if len(valid_attempts) >= ADMIN_MAX_FAILURES:
+            oldest = min(valid_attempts)
+            remaining = int((oldest + (ADMIN_LOCKOUT_MINUTES * 60)) - now)
+            return True, max(remaining, 1)
+        return False, 0
 
 
 def record_admin_failure(ip: str):
-    """Tracks a failed admin login attempt."""
+    """Thread-safe tracking of a failed admin login attempt."""
     now = time.time()
-    if ip not in admin_failed_attempts:
-        admin_failed_attempts[ip] = []
-    admin_failed_attempts[ip].append(now)
+    with admin_rate_lock:
+        admin_failed_attempts.setdefault(ip, []).append(now)
 
 
 def clear_admin_failures(ip: str):
-    """Resets failed attempts upon successful authentication."""
-    admin_failed_attempts.pop(ip, None)
+    """Thread-safe reset of failed attempts upon successful authentication."""
+    with admin_rate_lock:
+        admin_failed_attempts.pop(ip, None)
+
+
+def _resolve_safe_static_file(filename: str) -> str | None:
+    """Resolves an allowlisted static asset strictly inside SERVER_DIR or WEBSITE_DIR."""
+    for base in (SERVER_DIR, WEBSITE_DIR):
+        base_real = os.path.realpath(base)
+        target_real = os.path.realpath(os.path.join(base_real, filename))
+        try:
+            if os.path.commonpath([base_real, target_real]) == base_real and os.path.isfile(target_real):
+                return target_real
+        except ValueError:
+            continue
+    return None
+
+
+class JarvisHTTPServer(ThreadingHTTPServer):
+    """Concurrent HTTP server with daemon worker threads so idle sockets never block others."""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
 
 
 class LicenseRequestHandler(BaseHTTPRequestHandler):
-    """High-performance, secure request dispatcher for license verification and administration."""
+    """Concurrent, hardened request dispatcher for license verification and administration."""
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+        except Exception:
+            pass
 
     def log_message(self, format, *args):
-        # Clean production logging
         logger.info("%s - - [%s] %s", self.get_client_ip(), self.log_date_time_string(), format % args)
 
     def get_client_ip(self) -> str:
         """
-        Extracts real client IP address, supporting Cloudflare (CF-Connecting-IP)
-        and trusted reverse-proxy headers (X-Forwarded-For, X-Real-IP).
+        Extracts real client IP address safely.
+        Only inspects proxy headers when JARVIS_TRUST_PROXY is active (or on Render),
+        and strictly validates every candidate with ipaddress.ip_address().
         """
-        cf_ip = self.headers.get("CF-Connecting-IP")
-        if cf_ip and cf_ip.strip():
-            return cf_ip.strip()
+        peer_ip = _validate_ip(self.client_address[0]) or "0.0.0.0"
+        if not is_proxy_trusted():
+            return peer_ip
 
-        x_forwarded_for = self.headers.get("X-Forwarded-For")
-        if x_forwarded_for:
-            # First IP in chain is client IP
-            client_ip = x_forwarded_for.split(",")[0].strip()
-            if client_ip:
-                return client_ip
+        cf_ip = _validate_ip(self.headers.get("CF-Connecting-IP", ""))
+        if cf_ip:
+            return cf_ip
 
-        x_real_ip = self.headers.get("X-Real-IP")
+        x_real_ip = _validate_ip(self.headers.get("X-Real-IP", ""))
         if x_real_ip:
-            return x_real_ip.strip()
+            return x_real_ip
 
-        return self.client_address[0]
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            for part in xff.split(","):
+                validated = _validate_ip(part)
+                if validated:
+                    return validated
+                # Reject malformed/spoofed chains immediately
+                return peer_ip
+
+        return peer_ip
+
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
 
     def _send_json(self, status_code: int, data: dict):
-        """Transmits JSON payload with standard CORS and cache prevention headers."""
+        """Transmits JSON payload with standard CORS, security, and cache prevention headers."""
         payload = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -164,8 +342,22 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key, Authorization")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self._send_security_headers()
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+
+    def _extract_admin_key(self) -> str:
+        """Reads admin key from headers only (never query strings or URL logs)."""
+        header_key = self.headers.get("X-Admin-Key", "").strip()
+        if header_key:
+            return header_key
+        auth_header = self.headers.get("Authorization", "").strip()
+        if auth_header.startswith("Bearer "):
+            return auth_header[7:].strip()
+        return ""
 
     def do_OPTIONS(self):
         """Pre-flight CORS handler."""
@@ -174,14 +366,14 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key, Authorization")
         self.send_header("Content-Length", "0")
+        self._send_security_headers()
         self.end_headers()
 
     def do_GET(self):
-        """Handles health checks and authenticated administrative dashboard data."""
+        """Handles health checks, admin dashboard data, and allowlisted admin UI assets."""
         client_ip = self.get_client_ip()
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        query = urllib.parse.parse_qs(parsed.query)
+        path = urllib.parse.unquote(parsed.path)
 
         # 1. Public Health Check
         if path == "/api/health":
@@ -189,29 +381,23 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                 "status": "online",
                 "service": "Jarvis Maps AI Security & License Gateway",
                 "client_ip": client_ip,
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
             })
             return
 
         # 2. Authenticated Admin Dashboard
         if path == "/api/admin/dashboard":
-            # Check rate limiting
             is_limited, cooldown = is_admin_rate_limited(client_ip)
             if is_limited:
                 self._send_json(429, {
                     "error": f"Too many failed login attempts. Locked out for {cooldown} seconds.",
-                    "cooldown_seconds": cooldown
+                    "cooldown_seconds": cooldown,
                 })
                 return
 
-            auth_header = self.headers.get("Authorization", "")
-            bearer_key = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-            query_key = query.get("admin_key", [""])[0]
-            header_key = self.headers.get("X-Admin-Key", "")
-            candidate_key = header_key or bearer_key or query_key
-
+            candidate_key = self._extract_admin_key()
             expected_admin_key = get_admin_secret_key()
-            if candidate_key != expected_admin_key:
+            if not candidate_key or not secure_equals(candidate_key, expected_admin_key):
                 record_admin_failure(client_ip)
                 self._send_json(401, {"error": "Unauthorized: Invalid Admin Secret Key"})
                 return
@@ -226,9 +412,7 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                     blocked_ip_rows = cur.execute("SELECT * FROM blocked_ips ORDER BY blocked_at DESC").fetchall()
                     blocked_hwid_rows = cur.execute("SELECT * FROM blocked_hwids ORDER BY blocked_at DESC").fetchall()
                     log_rows = cur.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100").fetchall()
-                    passcode_row = cur.execute("SELECT value FROM app_config WHERE key = 'master_passcode'").fetchone()
-
-                    master_passcode = passcode_row["value"] if passcode_row else "Jarvis2026!"
+                    passcode_source, _ = get_master_passcode_status(conn)
 
                     lic_list = []
                     active_count = 0
@@ -242,9 +426,13 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                     blocked_ips = {r["ip"]: dict(r) for r in blocked_ip_rows}
                     blocked_hwids = {r["hwid"]: dict(r) for r in blocked_hwid_rows}
                     audit_logs = [dict(r) for r in log_rows]
+                    for entry in audit_logs:
+                        entry["details"] = redact_audit_details(entry.get("details", ""))
 
                     self._send_json(200, {
-                        "master_passcode": master_passcode,
+                        "master_passcode_set": passcode_source != "none",
+                        "master_passcode_source": passcode_source,
+                        "signing_public_key": get_signing_public_key_b64(),
                         "total_licenses": len(lic_list),
                         "active_licenses": active_count,
                         "total_blocked_ips": len(blocked_ips),
@@ -252,65 +440,39 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                         "licenses": lic_list,
                         "blocked_ips": blocked_ips,
                         "blocked_hwids": blocked_hwids,
-                        "audit_logs": audit_logs
+                        "audit_logs": audit_logs,
                     })
                 finally:
                     conn.close()
             return
 
-        # 3. Static Files & Admin Command Center Portal
-        static_file = None
-        content_type = "text/plain"
-
-        # Route / and /admin directly to the Admin Command Center
-        if path in ("/", "/admin", "/admin.html"):
-            for candidate in (
-                os.path.join(SERVER_DIR, "admin.html"),
-                os.path.join(_REPO_ROOT, "Website", "admin.html"),
-            ):
-                if os.path.isfile(candidate):
-                    static_file = candidate
-                    content_type = "text/html; charset=utf-8"
-                    break
-
-        elif path.startswith("/") and not path.startswith("/api/"):
-            clean_rel = path.lstrip("/")
-            for base in (
-                SERVER_DIR,
-                os.path.join(SERVER_DIR, "static"),
-                os.path.join(_REPO_ROOT, "Website"),
-            ):
-                target = os.path.join(base, clean_rel)
-                if os.path.isfile(target):
-                    static_file = target
-                    if clean_rel.endswith(".html"):
-                        content_type = "text/html; charset=utf-8"
-                    elif clean_rel.endswith(".css"):
-                        content_type = "text/css; charset=utf-8"
-                    elif clean_rel.endswith(".js"):
-                        content_type = "application/javascript; charset=utf-8"
-                    elif clean_rel.endswith(".png"):
-                        content_type = "image/png"
-                    elif clean_rel.endswith(".jpg") or clean_rel.endswith(".jpeg"):
-                        content_type = "image/jpeg"
-                    elif clean_rel.endswith(".json"):
-                        content_type = "application/json; charset=utf-8"
-                    break
-
-        if static_file:
-            try:
-                with open(static_file, "rb") as f:
-                    content = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(content)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                self.wfile.write(content)
-                return
-            except Exception as e:
-                logger.error("Error serving static file %s: %s", static_file, e)
+        # 3. Strictly Allowlisted Admin Portal Static Assets Only
+        allow_entry = _PUBLIC_STATIC_ALLOWLIST.get(path)
+        if allow_entry:
+            filename, content_type = allow_entry
+            static_file = _resolve_safe_static_file(filename)
+            if static_file:
+                try:
+                    with open(static_file, "rb") as f:
+                        content = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(content)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self._send_security_headers()
+                    if content_type.startswith("text/html"):
+                        self.send_header(
+                            "Content-Security-Policy",
+                            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                            "font-src 'self' https://fonts.gstatic.com; "
+                            "img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
+                        )
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+                except Exception as e:
+                    logger.error("Error serving static asset %s: %s", filename, e)
 
         self._send_json(404, {"error": "Not Found"})
 
@@ -318,18 +480,41 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
         """Handles license validation and administrative mutation actions."""
         client_ip = self.get_client_ip()
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        query = urllib.parse.parse_qs(parsed.query)
+        path = urllib.parse.unquote(parsed.path)
 
-        # Parse JSON body
-        content_length = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length", "0").strip()
+        try:
+            content_length = int(raw_cl) if raw_cl else 0
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+
+        if content_length < 0:
+            self._send_json(400, {"error": "Negative Content-Length header"})
+            return
+        if content_length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "Payload too large"})
+            return
+
         body = {}
         if content_length > 0:
             try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                raw_bytes = self.rfile.read(content_length)
+            except (TimeoutError, OSError):
+                self._send_json(408, {"error": "Request body read timed out"})
+                return
+            if len(raw_bytes) != content_length:
+                self._send_json(400, {"error": "Incomplete request body"})
+                return
+            try:
+                loaded = json.loads(raw_bytes.decode("utf-8"))
             except Exception:
                 self._send_json(400, {"error": "Malformed JSON payload"})
                 return
+            if not isinstance(loaded, dict):
+                self._send_json(400, {"error": "JSON payload must be an object"})
+                return
+            body = loaded
 
         # =========================================================================
         # 1. PUBLIC ENDPOINT: License & HWID Verification Engine
@@ -337,11 +522,14 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/license/verify":
             candidate_key = str(body.get("key", "")).strip()
             hwid = str(body.get("hwid", "")).strip()
-            platform_str = str(body.get("platform", "Unknown")).strip()
-            hostname_str = str(body.get("hostname", "")).strip()
+            nonce = str(body.get("nonce", "")).strip()
 
             if not candidate_key:
-                self._send_json(400, {"status": "failed", "message": "Missing key or passcode"})
+                self._send_json(400, {"status": "failed", "message": "Missing license key or passcode."})
+                return
+
+            if not hwid or len(hwid) < 8 or len(hwid) > 128:
+                self._send_json(400, {"status": "failed", "message": "Valid device Hardware ID (hwid) is required."})
                 return
 
             with db_lock:
@@ -349,81 +537,86 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                 try:
                     cur = conn.cursor()
 
-                    # Check IP blacklist
-                    ip_ban = cur.execute("SELECT * FROM blocked_ips WHERE ip = ?", (client_ip,)).fetchone()
-                    if ip_ban:
-                        expires_at = ip_ban["expires_at"]
-                        if expires_at:
-                            try:
-                                if datetime.utcnow() > datetime.fromisoformat(expires_at):
-                                    cur.execute("DELETE FROM blocked_ips WHERE ip = ?", (client_ip,))
-                                    conn.commit()
-                                    ip_ban = None
-                            except Exception:
-                                pass
-
-                    # Check Master Passcode (Emergency owner override: accepts Vareen2608, Jarvis2026!, or db value)
-                    passcode_row = cur.execute("SELECT value FROM app_config WHERE key = 'master_passcode'").fetchone()
-                    db_master_passcode = passcode_row["value"] if passcode_row else "Vareen2608"
-                    valid_master_passcodes = {db_master_passcode, "Vareen2608", "Jarvis2026!"}
-
-                    if candidate_key in valid_master_passcodes:
-                        # Clear any temporary bans and failed attempts immediately
-                        cur.execute("DELETE FROM blocked_ips WHERE ip = ?", (client_ip,))
-                        cur.execute("DELETE FROM failed_attempts WHERE identifier IN (?, ?)", (client_ip, hwid))
-                        add_audit_log("AUTH_SUCCESS", client_ip, hwid, "Valid master passcode authorization (override lockout)", conn)
-                        conn.commit()
-                        token = secrets.token_hex(24)
-                        self._send_json(200, {
-                            "status": "authorized",
-                            "ip": client_ip,
-                            "hwid": hwid,
-                            "tier": "Master Passcode Enterprise",
-                            "expires_at": None,
-                            "token": token,
-                            "server_time": datetime.utcnow().isoformat()
-                        })
-                        return
-
-                    # If not master passcode, enforce IP ban if still active
-                    if ip_ban:
-                        add_audit_log("BLOCKED_ACCESS", client_ip, hwid, f"Blocked IP rejected", conn)
+                    # 1. Check permanent HWID blacklist first
+                    hwid_ban = cur.execute("SELECT * FROM blocked_hwids WHERE hwid = ?", (hwid,)).fetchone()
+                    if hwid_ban:
+                        add_audit_log("BLOCKED_ACCESS", client_ip, hwid, "Blocked HWID rejected", conn)
                         conn.commit()
                         self._send_json(403, {
                             "status": "blocked",
-                            "message": "Your IP address is blacklisted on this server."
+                            "ban_type": "permanent",
+                            "message": "Your device Hardware ID (HWID) is permanently blacklisted.",
                         })
                         return
 
-                    # Check HWID blacklist
-                    if hwid:
-                        hwid_ban = cur.execute("SELECT * FROM blocked_hwids WHERE hwid = ?", (hwid,)).fetchone()
-                        if hwid_ban:
-                            add_audit_log("BLOCKED_ACCESS", client_ip, hwid, f"Blocked HWID rejected", conn)
+                    # 2. Check IP blacklist / temporary cooldown (evaluated BEFORE credential check)
+                    ip_ban = cur.execute("SELECT * FROM blocked_ips WHERE ip = ?", (client_ip,)).fetchone()
+                    if ip_ban:
+                        expires_at = ip_ban["expires_at"]
+                        cooldown_remaining = None
+                        if expires_at:
+                            try:
+                                exp_dt = datetime.fromisoformat(expires_at)
+                                now_dt = datetime.utcnow()
+                                if now_dt > exp_dt:
+                                    cur.execute("DELETE FROM blocked_ips WHERE ip = ?", (client_ip,))
+                                    cur.execute("DELETE FROM failed_attempts WHERE identifier = ?", (f"ip:{client_ip}",))
+                                    conn.commit()
+                                    ip_ban = None
+                                else:
+                                    cooldown_remaining = max(1, int((exp_dt - now_dt).total_seconds()))
+                            except Exception:
+                                pass
+                        if ip_ban:
+                            add_audit_log("BLOCKED_ACCESS", client_ip, hwid, "Blocked IP rejected", conn)
                             conn.commit()
-                            self._send_json(403, {
+                            resp_payload = {
                                 "status": "blocked",
-                                "message": "Your device Hardware ID (HWID) is permanently blacklisted."
-                            })
+                                "ban_type": "temporary" if expires_at else "permanent",
+                                "message": (
+                                    f"Too many failed attempts. Temporary cooldown active ({cooldown_remaining}s remaining)."
+                                    if cooldown_remaining
+                                    else "Your IP address is blacklisted on this server."
+                                ),
+                            }
+                            if cooldown_remaining:
+                                resp_payload["cooldown_seconds"] = cooldown_remaining
+                            self._send_json(403, resp_payload)
                             return
 
-                    # Check License Key
+                    # 3. Check Master Passcode (owner override)
+                    if verify_server_master_passcode(conn, candidate_key):
+                        cur.execute(
+                            "DELETE FROM failed_attempts WHERE identifier IN (?, ?, ?, ?)",
+                            (f"ip:{client_ip}", f"hwid:{hwid}", client_ip, hwid),
+                        )
+                        add_audit_log("AUTH_SUCCESS", client_ip, hwid, "Valid master passcode authorization", conn)
+                        conn.commit()
+                        self._send_json(200, build_signed_auth_payload(
+                            key_id="MASTER",
+                            hwid=hwid,
+                            tier="Master Passcode Enterprise",
+                            expires_at=None,
+                            nonce=nonce,
+                            client_ip=client_ip,
+                        ))
+                        return
+
+                    # 4. Check License Key
                     lic_row = cur.execute("SELECT * FROM licenses WHERE key = ?", (candidate_key,)).fetchone()
                     if lic_row:
                         lic = dict(lic_row)
                         bound_hwids = json.loads(lic["bound_hwids"])
 
-                        # Check if revoked
                         if lic["status"] != "ACTIVE":
                             add_audit_log("AUTH_FAILED", client_ip, hwid, f"Inactive key status: {lic['status']}", conn)
                             conn.commit()
                             self._send_json(200, {
                                 "status": "failed",
-                                "message": f"License key is {lic['status'].lower()}."
+                                "message": f"License key is {lic['status'].lower()}.",
                             })
                             return
 
-                        # Check expiry
                         if lic["expires_at"]:
                             try:
                                 exp = datetime.fromisoformat(lic["expires_at"])
@@ -433,103 +626,111 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                                     conn.commit()
                                     self._send_json(200, {
                                         "status": "failed",
-                                        "message": "License key has expired."
+                                        "message": "License key has expired.",
                                     })
                                     return
                             except Exception:
                                 pass
 
-                        # Check HWID Binding
-                        if hwid:
-                            if hwid not in bound_hwids:
-                                if len(bound_hwids) >= lic["max_devices"]:
-                                    add_audit_log("AUTH_FAILED", client_ip, hwid, "Max device activations exceeded", conn)
-                                    conn.commit()
-                                    self._send_json(200, {
-                                        "status": "failed",
-                                        "message": f"License activation limit reached ({lic['max_devices']} devices bound)."
-                                    })
-                                    return
-                                # Bind new device
-                                bound_hwids.append(hwid)
-                                conn.execute("UPDATE licenses SET bound_hwids = ? WHERE key = ?",
-                                             (json.dumps(bound_hwids), candidate_key))
+                        # Strict HWID binding (always required)
+                        if hwid not in bound_hwids:
+                            if len(bound_hwids) >= lic["max_devices"]:
+                                add_audit_log("AUTH_FAILED", client_ip, hwid, "Max device activations exceeded", conn)
+                                conn.commit()
+                                self._send_json(200, {
+                                    "status": "failed",
+                                    "message": f"License activation limit reached ({lic['max_devices']} devices bound).",
+                                })
+                                return
+                            bound_hwids.append(hwid)
+                            conn.execute(
+                                "UPDATE licenses SET bound_hwids = ? WHERE key = ?",
+                                (json.dumps(bound_hwids), candidate_key),
+                            )
 
-                        # Success!
-                        cur.execute("DELETE FROM failed_attempts WHERE identifier IN (?, ?)", (client_ip, hwid))
+                        cur.execute(
+                            "DELETE FROM failed_attempts WHERE identifier IN (?, ?, ?, ?)",
+                            (f"ip:{client_ip}", f"hwid:{hwid}", client_ip, hwid),
+                        )
                         add_audit_log("AUTH_SUCCESS", client_ip, hwid, f"Valid license authorization ({lic['tier']})", conn)
                         conn.commit()
-                        token = secrets.token_hex(24)
-                        self._send_json(200, {
-                            "status": "authorized",
-                            "ip": client_ip,
-                            "hwid": hwid,
-                            "tier": lic["tier"],
-                            "expires_at": lic["expires_at"],
-                            "token": token,
-                            "server_time": datetime.utcnow().isoformat()
-                        })
+                        self._send_json(200, build_signed_auth_payload(
+                            key_id=hashlib.sha256(candidate_key.encode("utf-8")).hexdigest()[:16],
+                            hwid=hwid,
+                            tier=lic["tier"],
+                            expires_at=lic["expires_at"],
+                            nonce=nonce,
+                            client_ip=client_ip,
+                        ))
                         return
 
-                    # Credential Failed — Increment failure tracker
-                    identifier = hwid or client_ip
-                    fail_row = cur.execute("SELECT count FROM failed_attempts WHERE identifier = ?", (identifier,)).fetchone()
-                    current_fails = (fail_row["count"] + 1) if fail_row else 1
+                    # 5. Credential Failed — track BOTH IP and HWID independently
+                    now_iso = datetime.utcnow().isoformat()
+                    ip_id = f"ip:{client_ip}"
+                    hwid_id = f"hwid:{hwid}"
 
-                    cur.execute("""
-                        INSERT OR REPLACE INTO failed_attempts (identifier, count, last_attempt)
-                        VALUES (?, ?, ?)
-                    """, (identifier, current_fails, datetime.utcnow().isoformat()))
+                    ip_row = cur.execute("SELECT count FROM failed_attempts WHERE identifier = ?", (ip_id,)).fetchone()
+                    ip_fails = (ip_row["count"] + 1) if ip_row else 1
+                    cur.execute(
+                        "INSERT OR REPLACE INTO failed_attempts (identifier, count, last_attempt) VALUES (?, ?, ?)",
+                        (ip_id, ip_fails, now_iso),
+                    )
 
-                    max_allowed = 3
-                    remaining = max(0, max_allowed - current_fails)
+                    hw_row = cur.execute("SELECT count FROM failed_attempts WHERE identifier = ?", (hwid_id,)).fetchone()
+                    hw_fails = (hw_row["count"] + 1) if hw_row else 1
+                    cur.execute(
+                        "INSERT OR REPLACE INTO failed_attempts (identifier, count, last_attempt) VALUES (?, ?, ?)",
+                        (hwid_id, hw_fails, now_iso),
+                    )
 
-                    if current_fails >= max_allowed:
-                        # Apply progressive temporary IP lockout (15 minutes) rather than permanent immediate ban
-                        cooldown_exp = (datetime.utcnow() + timedelta(minutes=15)).isoformat()
-                        cur.execute("""
+                    worst_fails = max(ip_fails, hw_fails)
+                    remaining = max(0, AUTH_MAX_FAILURES - worst_fails)
+
+                    if worst_fails >= AUTH_MAX_FAILURES:
+                        cooldown_seconds = AUTH_LOCKOUT_MINUTES * 60
+                        cooldown_exp = (datetime.utcnow() + timedelta(minutes=AUTH_LOCKOUT_MINUTES)).isoformat()
+                        cur.execute(
+                            """
                             INSERT OR REPLACE INTO blocked_ips (ip, blocked_at, reason, attempts, expires_at)
                             VALUES (?, ?, ?, ?, ?)
-                        """, (client_ip, datetime.utcnow().isoformat(), "Exceeded 3 failed attempts", current_fails, cooldown_exp))
+                            """,
+                            (client_ip, now_iso, "Exceeded 3 failed attempts", worst_fails, cooldown_exp),
+                        )
                         add_audit_log("IP_COOLDOWN", client_ip, hwid, "15-minute temporary lockout applied", conn)
                         conn.commit()
                         self._send_json(403, {
                             "status": "blocked",
-                            "message": "Security lockout: 3 consecutive failed attempts. Temporary 15-minute cooldown active."
+                            "ban_type": "temporary",
+                            "cooldown_seconds": cooldown_seconds,
+                            "message": "Security lockout: 3 consecutive failed attempts. Temporary 15-minute cooldown active.",
                         })
                         return
 
-                    add_audit_log("AUTH_FAILED", client_ip, hwid, f"Failed attempt #{current_fails}", conn)
+                    add_audit_log("AUTH_FAILED", client_ip, hwid, f"Failed attempt #{worst_fails}", conn)
                     conn.commit()
                     self._send_json(200, {
                         "status": "failed",
                         "message": "Invalid license key or master passcode.",
-                        "remaining_attempts": remaining
+                        "remaining_attempts": remaining,
                     })
                 finally:
                     conn.close()
             return
 
         # =========================================================================
-        # 2. ADMINISTRATIVE ENDPOINTS (Protected with X-Admin-Key & Rate-Limiting)
+        # 2. ADMINISTRATIVE ENDPOINTS (Protected with Header Admin Key & Rate-Limiting)
         # =========================================================================
         is_limited, cooldown = is_admin_rate_limited(client_ip)
         if is_limited:
             self._send_json(429, {
                 "error": f"Too many failed admin requests. Locked out for {cooldown} seconds.",
-                "cooldown_seconds": cooldown
+                "cooldown_seconds": cooldown,
             })
             return
 
-        auth_header = self.headers.get("Authorization", "")
-        bearer_key = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-        query_key = query.get("admin_key", [""])[0]
-        header_key = self.headers.get("X-Admin-Key", "")
-        body_key = body.get("admin_key", "")
-        candidate_admin_key = header_key or bearer_key or body_key or query_key
-
+        candidate_admin_key = self._extract_admin_key()
         expected_admin_key = get_admin_secret_key()
-        if candidate_admin_key != expected_admin_key:
+        if not candidate_admin_key or not secure_equals(candidate_admin_key, expected_admin_key):
             record_admin_failure(client_ip)
             self._send_json(401, {"error": "Unauthorized: Invalid Admin Secret Key"})
             return
@@ -539,56 +740,74 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
         with db_lock:
             conn = get_db()
             try:
-                # -----------------------------------------------------------------
                 # Update Master Passcode
-                # -----------------------------------------------------------------
                 if path == "/api/admin/update-passcode":
-                    new_passcode = body.get("new_passcode", "").strip()
-                    if not new_passcode or len(new_passcode) < 3:
-                        self._send_json(400, {"error": "New passcode must be at least 3 characters."})
+                    new_passcode = str(body.get("new_passcode", "")).strip()
+                    if not new_passcode or len(new_passcode) < 8:
+                        self._send_json(400, {"error": "New passcode must be at least 8 characters."})
+                        return
+                    if is_leaked_passcode(new_passcode):
+                        self._send_json(400, {"error": "Cannot reuse a previously compromised passcode."})
                         return
 
-                    conn.execute("""
-                        INSERT OR REPLACE INTO app_config (key, value, updated_at)
-                        VALUES (?, ?, ?)
-                    """, ("master_passcode", new_passcode, datetime.utcnow().isoformat()))
+                    if get_master_passcode_override():
+                        self._send_json(409, {
+                            "error": "Master passcode is pinned by the JARVIS_MASTER_PASSCODE environment variable. "
+                                     "Change it in your hosting dashboard instead.",
+                        })
+                        return
+
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_config (key, value, updated_at) VALUES (?, ?, ?)",
+                        ("master_passcode_hash", hash_secret(new_passcode), datetime.utcnow().isoformat()),
+                    )
+                    conn.execute("DELETE FROM app_config WHERE key = 'master_passcode'")
                     add_audit_log("PASSCODE_CHANGED", client_ip, "", "Master passcode updated securely", conn)
                     conn.commit()
-                    backup_sqlite_database(conn, BACKUPS_DIR)
+                    backup_sqlite_database(conn, get_backups_dir())
 
                     self._send_json(200, {
                         "success": True,
                         "status": "success",
                         "message": "Master passcode updated successfully.",
-                        "master_passcode": new_passcode
                     })
                     return
 
-                # -----------------------------------------------------------------
                 # Generate Customer License Key
-                # -----------------------------------------------------------------
                 if path == "/api/admin/generate-key":
                     preset = str(body.get("preset", "")).lower().strip()
                     if preset == "1_month":
                         duration_days = 30
-                        tier = body.get("tier") or "Pro 1-Month"
+                        tier = str(body.get("tier") or "Pro 1-Month")
                     elif preset == "3_months":
                         duration_days = 90
-                        tier = body.get("tier") or "Pro 3-Month"
+                        tier = str(body.get("tier") or "Pro 3-Month")
                     elif preset == "6_months":
                         duration_days = 180
-                        tier = body.get("tier") or "Pro 6-Month"
+                        tier = str(body.get("tier") or "Pro 6-Month")
                     elif preset == "12_months":
                         duration_days = 365
-                        tier = body.get("tier") or "Enterprise 12-Month"
+                        tier = str(body.get("tier") or "Enterprise 12-Month")
                     elif preset == "lifetime":
                         duration_days = 0
-                        tier = body.get("tier") or "Enterprise Lifetime"
+                        tier = str(body.get("tier") or "Enterprise Lifetime")
                     else:
-                        duration_days = int(body.get("duration_days", 365))
-                        tier = body.get("tier", "Professional Studio")
+                        try:
+                            duration_days = max(0, int(body.get("duration_days", 365)))
+                        except (TypeError, ValueError):
+                            self._send_json(400, {"error": "Invalid duration_days"})
+                            return
+                        tier = str(body.get("tier") or "Professional Studio")
 
-                    max_devices = int(body.get("max_devices") or body.get("device_limit") or 1)
+                    try:
+                        max_devices = int(body.get("max_devices") or body.get("device_limit") or 1)
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "Invalid max_devices"})
+                        return
+                    if max_devices < 1:
+                        self._send_json(400, {"error": "max_devices must be at least 1"})
+                        return
+
                     notes = str(body.get("notes") or body.get("client_name") or "").strip()
 
                     entropy = secrets.token_hex(8).upper()
@@ -601,16 +820,19 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                     created_at = datetime.utcnow().isoformat()
                     duration_display = "Lifetime" if duration_days == 0 else f"{duration_days} Days"
 
-                    conn.execute("""
+                    conn.execute(
+                        """
                         INSERT INTO licenses (
                             key, tier, status, max_devices, bound_hwids, created_at,
                             expires_at, notes, client_name, preset, duration_display
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (new_key, tier, "ACTIVE", max_devices, "[]", created_at, expires_at, notes, notes, preset, duration_display))
+                        """,
+                        (new_key, tier, "ACTIVE", max_devices, "[]", created_at, expires_at, notes, notes, preset, duration_display),
+                    )
 
                     add_audit_log("KEY_GENERATED", client_ip, "", f"Created key {new_key} ({tier})", conn)
                     conn.commit()
-                    backup_sqlite_database(conn, BACKUPS_DIR)
+                    backup_sqlite_database(conn, get_backups_dir())
 
                     self._send_json(200, {
                         "success": True,
@@ -624,73 +846,65 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
                         "max_devices": max_devices,
                         "device_limit": max_devices,
                         "notes": notes,
-                        "client_name": notes
+                        "client_name": notes,
                     })
                     return
 
-                # -----------------------------------------------------------------
-                # Revoke Key
-                # -----------------------------------------------------------------
-                if path == "/api/admin/revoke-key":
-                    target_key = body.get("key", "").strip()
-                    conn.execute("UPDATE licenses SET status = 'REVOKED' WHERE key = ?", (target_key,))
-                    add_audit_log("KEY_REVOKED", client_ip, "", f"Revoked key {target_key}", conn)
+                # Key Mutation Endpoints (accept both "key" and "license_key")
+                if path in (
+                    "/api/admin/revoke-key",
+                    "/api/admin/reactivate-key",
+                    "/api/admin/delete-key",
+                    "/api/admin/reset-hwid",
+                ):
+                    target_key = str(body.get("key") or body.get("license_key") or "").strip()
+                    if not target_key:
+                        self._send_json(400, {"error": "Missing license key."})
+                        return
+
+                    if path == "/api/admin/revoke-key":
+                        cur = conn.execute("UPDATE licenses SET status = 'REVOKED' WHERE key = ?", (target_key,))
+                        event, status_str, log_msg = "KEY_REVOKED", "revoked", f"Revoked key {target_key}"
+                    elif path == "/api/admin/reactivate-key":
+                        cur = conn.execute("UPDATE licenses SET status = 'ACTIVE' WHERE key = ?", (target_key,))
+                        event, status_str, log_msg = "KEY_REACTIVATED", "active", f"Reactivated key {target_key}"
+                    elif path == "/api/admin/delete-key":
+                        cur = conn.execute("DELETE FROM licenses WHERE key = ?", (target_key,))
+                        event, status_str, log_msg = "KEY_DELETED", "deleted", f"Deleted key {target_key}"
+                    else:
+                        cur = conn.execute("UPDATE licenses SET bound_hwids = '[]' WHERE key = ?", (target_key,))
+                        event, status_str, log_msg = "HWID_RESET", "reset", f"Reset devices for key {target_key}"
+
+                    if cur.rowcount == 0:
+                        self._send_json(404, {"error": f"License key '{target_key}' not found."})
+                        return
+
+                    add_audit_log(event, client_ip, "", log_msg, conn)
                     conn.commit()
-                    self._send_json(200, {"success": True, "status": "revoked", "key": target_key})
+                    self._send_json(200, {"success": True, "status": status_str, "key": target_key})
                     return
 
-                # -----------------------------------------------------------------
-                # Reactivate Key
-                # -----------------------------------------------------------------
-                if path == "/api/admin/reactivate-key":
-                    target_key = body.get("key", "").strip()
-                    conn.execute("UPDATE licenses SET status = 'ACTIVE' WHERE key = ?", (target_key,))
-                    add_audit_log("KEY_REACTIVATED", client_ip, "", f"Reactivated key {target_key}", conn)
-                    conn.commit()
-                    self._send_json(200, {"success": True, "status": "active", "key": target_key})
-                    return
-
-                # -----------------------------------------------------------------
-                # Delete Key
-                # -----------------------------------------------------------------
-                if path == "/api/admin/delete-key":
-                    target_key = body.get("key", "").strip()
-                    conn.execute("DELETE FROM licenses WHERE key = ?", (target_key,))
-                    add_audit_log("KEY_DELETED", client_ip, "", f"Deleted key {target_key}", conn)
-                    conn.commit()
-                    self._send_json(200, {"success": True, "status": "deleted", "key": target_key})
-                    return
-
-                # -----------------------------------------------------------------
-                # Reset Bound HWIDs
-                # -----------------------------------------------------------------
-                if path == "/api/admin/reset-hwid":
-                    target_key = body.get("key", "").strip()
-                    conn.execute("UPDATE licenses SET bound_hwids = '[]' WHERE key = ?", (target_key,))
-                    add_audit_log("HWID_RESET", client_ip, "", f"Reset devices for key {target_key}", conn)
-                    conn.commit()
-                    self._send_json(200, {"success": True, "status": "reset", "key": target_key})
-                    return
-
-                # -----------------------------------------------------------------
                 # Unblock IP
-                # -----------------------------------------------------------------
                 if path == "/api/admin/unblock-ip":
-                    ip_to_unblock = body.get("ip", "").strip()
+                    ip_to_unblock = str(body.get("ip", "")).strip()
+                    if not ip_to_unblock:
+                        self._send_json(400, {"error": "Missing IP address."})
+                        return
                     conn.execute("DELETE FROM blocked_ips WHERE ip = ?", (ip_to_unblock,))
-                    conn.execute("DELETE FROM failed_attempts WHERE identifier = ?", (ip_to_unblock,))
+                    conn.execute("DELETE FROM failed_attempts WHERE identifier IN (?, ?)", (f"ip:{ip_to_unblock}", ip_to_unblock))
                     add_audit_log("IP_UNBLOCKED", client_ip, "", f"Unblocked IP {ip_to_unblock}", conn)
                     conn.commit()
                     self._send_json(200, {"success": True, "status": "unblocked", "ip": ip_to_unblock})
                     return
 
-                # -----------------------------------------------------------------
                 # Unblock HWID
-                # -----------------------------------------------------------------
                 if path == "/api/admin/unblock-hwid":
-                    hwid_to_unblock = body.get("hwid", "").strip()
+                    hwid_to_unblock = str(body.get("hwid", "")).strip()
+                    if not hwid_to_unblock:
+                        self._send_json(400, {"error": "Missing HWID."})
+                        return
                     conn.execute("DELETE FROM blocked_hwids WHERE hwid = ?", (hwid_to_unblock,))
-                    conn.execute("DELETE FROM failed_attempts WHERE identifier = ?", (hwid_to_unblock,))
+                    conn.execute("DELETE FROM failed_attempts WHERE identifier IN (?, ?)", (f"hwid:{hwid_to_unblock}", hwid_to_unblock))
                     add_audit_log("HWID_UNBLOCKED", client_ip, "", f"Unblocked HWID {hwid_to_unblock}", conn)
                     conn.commit()
                     self._send_json(200, {"success": True, "status": "unblocked", "hwid": hwid_to_unblock})
@@ -702,10 +916,10 @@ class LicenseRequestHandler(BaseHTTPRequestHandler):
 
 
 def run_server(port=8081):
-    """Starts the HTTP server daemon on all interfaces."""
+    """Starts the concurrent HTTP server daemon on all interfaces."""
     init_database()
     server_address = ("0.0.0.0", port)
-    httpd = HTTPServer(server_address, LicenseRequestHandler)
+    httpd = JarvisHTTPServer(server_address, LicenseRequestHandler)
     logger.info("Jarvis Maps AI Security & License Gateway active on 0.0.0.0:%d", port)
     try:
         httpd.serve_forever()

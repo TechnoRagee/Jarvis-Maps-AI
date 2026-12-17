@@ -2045,7 +2045,9 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
         "Google Maps URL": a.get("maps_url", ""),
         "Source": a.get("source", "OpenStreetMap"),
     } for a in areas]
-    pd.DataFrame(rows).to_excel(filepath, index=False)
+    from utils.export_security import sanitize_dataframe_for_export
+
+    sanitize_dataframe_for_export(pd.DataFrame(rows)).to_excel(filepath, index=False)
 
 
 def save_area_to_kml(areas: List[Dict[str, Any]], filepath: str):

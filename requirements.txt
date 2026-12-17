@@ -13,5 +13,8 @@ sounddevice
 SpeechRecognition
 scipy
 xlrd
-Pillow>=10.0.0
-certifi>=2024.2.2
+Pillow>=13.0.0
+certifi>=2026.6.17
+cryptography>=42.0.0
+urllib3>=2.6.0
+filelock>=3.20.0

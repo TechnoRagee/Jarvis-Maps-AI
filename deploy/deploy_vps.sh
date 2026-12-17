@@ -40,22 +40,30 @@ else
     echo "[*] Fresh database initialization will occur on first service launch."
 fi
 
-echo "[3/7] Setting up Python virtual environment..."
+echo "[3/7] Setting up Python virtual environment & server dependencies..."
 if [[ ! -d "${APP_DIR}/venv" ]]; then
     python3 -m venv "${APP_DIR}/venv"
 fi
+"${APP_DIR}/venv/bin/pip" install --upgrade pip
+"${APP_DIR}/venv/bin/pip" install -r "${APP_DIR}/server/requirements.txt"
 
-echo "[4/7] Configuring Administrator Secret Key..."
+echo "[4/7] Configuring Administrator Secret Key & Proxy Trust..."
 SECRET_FILE="${CONFIG_DIR}/admin_secret.key"
 if [[ ! -f "${SECRET_FILE}" ]]; then
     # Generate secure random key if not already provisioned
-    GENERATED_KEY="JARVIS-ADMIN-$(openssl rand -hex 16 | tr '[:lower:]' '[:upper:]')"
+    GENERATED_KEY="JARVIS-ADMIN-$(openssl rand -hex 24 | tr '[:lower:]' '[:upper:]')"
     echo "${GENERATED_KEY}" > "${SECRET_FILE}"
     echo "[+] Generated new secure administrator key."
 else
     echo "[*] Existing administrator key preserved."
 fi
 chmod 600 "${SECRET_FILE}"
+
+ENV_FILE="${CONFIG_DIR}/production.env"
+if [[ ! -f "${ENV_FILE}" ]]; then
+    echo "JARVIS_TRUST_PROXY=1" > "${ENV_FILE}"
+    chmod 600 "${ENV_FILE}"
+fi
 
 echo "[5/7] Configuring Nginx Web Server..."
 cp deploy/nginx.conf /etc/nginx/sites-available/jarvismaps

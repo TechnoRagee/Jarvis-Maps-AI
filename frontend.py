@@ -91,6 +91,9 @@ from utils.license_manager import (
     get_machine_hwid,
     check_local_hardware_ban,
     apply_local_hardware_ban,
+    check_local_cooldown,
+    apply_local_cooldown,
+    clear_local_ban_state,
     save_active_license_token,
     get_cached_license,
     verify_online_license,
@@ -1774,10 +1777,16 @@ class StartupLockDialog:
         self._build_ui()
 
     def _build_ui(self):
-        # 1. Check for active local hardware ban
+        # 1. Check for active local hardware ban or temporary cooldown
         is_banned, ban_reason = check_local_hardware_ban()
         if is_banned:
             self._render_hardware_banned_ui(ban_reason)
+            return
+
+        is_cooling, cooldown_secs, cool_reason = check_local_cooldown()
+        if is_cooling:
+            mins = max(1, (cooldown_secs + 59) // 60)
+            self._render_cooldown_ui(mins, cool_reason)
             return
 
         self.card = tk.Frame(self.root, bg=BG_CARD, padx=26, pady=24, highlightthickness=1, highlightbackground=BORDER)
@@ -1860,15 +1869,49 @@ class StartupLockDialog:
         # Security policy notice
         sec_notice = tk.Label(
             self.card,
-            text="🔒 Cloud IP Blacklist & HWID Protection Active.\n3 failed attempts permanently blacklists your IP and locks this device.",
+            text="🔒 Cloud IP Cooldown & HWID Protection Active.\n3 failed attempts trigger a 15-minute security cooldown.",
             font=("Segoe UI", 8), bg=BG_CARD, fg="#64748b", justify="center"
         )
         sec_notice.pack(pady=(6, 0))
 
         self.pass_entry.focus_force()
 
+    def _render_cooldown_ui(self, remaining_mins: int, reason: str):
+        """Displays a temporary cooldown notice that clears automatically once the timer expires."""
+        cool_card = tk.Frame(self.root, bg="#171207", padx=26, pady=28, highlightthickness=2, highlightbackground="#d97706")
+        cool_card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        tk.Label(cool_card, text="⏳", font=("Segoe UI", 36), bg="#171207", fg="#f59e0b").pack(pady=(0, 6))
+        tk.Label(cool_card, text="TEMPORARY SECURITY COOLDOWN", font=("Segoe UI", 14, "bold"), bg="#171207", fg="#fbbf24").pack()
+        tk.Label(
+            cool_card,
+            text=f"Too many failed authentication attempts.\nPlease wait about {remaining_mins} minute(s) before trying again.",
+            font=FONT_SUB, bg="#171207", fg="#fde68a", justify="center"
+        ).pack(pady=(6, 16))
+
+        hw_box = tk.Frame(cool_card, bg="#261d09", padx=12, pady=10, highlightthickness=1, highlightbackground="#92400e")
+        hw_box.pack(fill="x", pady=(0, 16))
+        tk.Label(hw_box, text=f"HWID: {self.hwid}", font=("Consolas", 10, "bold"), bg="#261d09", fg="#fde68a").pack(anchor="w")
+        tk.Label(hw_box, text=f"DETAILS: {reason}", font=FONT_SMALL, bg="#261d09", fg="#fcd34d").pack(anchor="w", pady=(3, 0))
+
+        def _retry():
+            for widget in self.root.winfo_children():
+                widget.destroy()
+            self._build_ui()
+
+        tk.Button(
+            cool_card, text="🔄 Check Cooldown Status", font=FONT_BTN, bg="#92400e", fg=TEXT_WHITE,
+            activebackground="#b45309", relief="flat", cursor="hand2", pady=8,
+            command=_retry
+        ).pack(fill="x", pady=(0, 8))
+        tk.Button(
+            cool_card, text="Exit Application", font=FONT_BTN, bg="#1f2937", fg=TEXT_WHITE,
+            activebackground="#374151", relief="flat", cursor="hand2", pady=8,
+            command=lambda: (self.root.destroy(), sys.exit(0))
+        ).pack(fill="x")
+
     def _render_hardware_banned_ui(self, ban_reason: str):
-        """Displays irreversible security lockout screen when workstation is hardware-banned."""
+        """Displays security lockout screen when workstation is permanently hardware-banned."""
         banned_card = tk.Frame(self.root, bg="#180709", padx=26, pady=28, highlightthickness=2, highlightbackground="#dc2626")
         banned_card.pack(fill="both", expand=True, padx=16, pady=16)
 
@@ -1876,8 +1919,8 @@ class StartupLockDialog:
         tk.Label(banned_card, text="WORKSTATION BLACKLISTED", font=("Segoe UI", 15, "bold"), bg="#180709", fg="#ef4444").pack()
         
         desc = (
-            "This device and its associated IP address have been permanently blacklisted.\n"
-            "Unauthorized intrusion or excessive failed authentication attempts detected."
+            "This device has been blacklisted by the license server.\n"
+            "Contact the administrator to unblock this Hardware ID if this was in error."
         )
         tk.Label(banned_card, text=desc, font=FONT_SUB, bg="#180709", fg="#fca5a5", justify="center").pack(pady=(6, 16))
 
@@ -1886,6 +1929,19 @@ class StartupLockDialog:
         hw_box.pack(fill="x", pady=(0, 16))
         tk.Label(hw_box, text=f"BANNED HWID: {self.hwid}", font=("Consolas", 10, "bold"), bg="#270d10", fg="#fca5a5").pack(anchor="w")
         tk.Label(hw_box, text=f"REASON: {ban_reason}", font=FONT_SMALL, bg="#270d10", fg="#f87171").pack(anchor="w", pady=(3, 0))
+
+        def _recheck_server():
+            # Probe server with a non-mutating check? No — clear local lock only if user retries and server doesn't say permanent ban
+            clear_local_ban_state()
+            for widget in self.root.winfo_children():
+                widget.destroy()
+            self._build_ui()
+
+        tk.Button(
+            banned_card, text="🔄 Re-verify with License Server", font=FONT_BTN, bg="#1f2937", fg=TEXT_WHITE,
+            activebackground="#374151", relief="flat", cursor="hand2", pady=8,
+            command=_recheck_server
+        ).pack(fill="x", pady=(0, 8))
 
         tk.Button(
             banned_card, text="Exit Application", font=FONT_BTN, bg="#7f1d1d", fg=TEXT_WHITE,
@@ -1985,8 +2041,9 @@ class StartupLockDialog:
         status = res.get("status")
 
         if status == "authorized":
-            # Success! Save cached token for offline access
-            lic_data = res.get("license", res)
+            # Success! Save cryptographically signed certificate for offline access
+            clear_local_ban_state()
+            lic_data = dict(res)
             lic_data["key"] = candidate
             save_active_license_token(lic_data)
             self.err_lbl.config(text="✓ Authenticated successfully! Launching studio...", fg="#4ade80")
@@ -1995,13 +2052,15 @@ class StartupLockDialog:
             return
 
         elif status == "blocked":
-            # IP or Device is blacklisted on server
-            apply_local_hardware_ban(res.get("message", "Cloud IP / Device Blacklisted"))
-            messagebox.showerror(
-                "Access Permanently Denied",
-                res.get("message", "Your IP address or Workstation has been permanently blacklisted."),
-                parent=self.root
-            )
+            ban_type = res.get("ban_type", "temporary")
+            msg = res.get("message", "Security cooldown active.")
+            if ban_type == "permanent":
+                apply_local_hardware_ban(msg)
+                messagebox.showerror("Access Permanently Denied", msg, parent=self.root)
+            else:
+                cooldown_secs = int(res.get("cooldown_seconds") or 900)
+                apply_local_cooldown(cooldown_secs, msg)
+                messagebox.showwarning("Temporary Security Cooldown", msg, parent=self.root)
             self.root.destroy()
             sys.exit(0)
 
@@ -2010,17 +2069,17 @@ class StartupLockDialog:
             remaining = res.get("remaining_attempts", self.max_attempts - self.attempts - 1)
             self.attempts += 1
             if remaining <= 0:
-                apply_local_hardware_ban("3 Failed authentication attempts (IP Blacklisted)")
-                messagebox.showerror(
-                    "Security Lockdown",
-                    "Maximum failed attempts exceeded.\nYour IP address and Hardware ID (HWID) have been permanently blacklisted.",
+                apply_local_cooldown(900, "3 Failed authentication attempts (15-minute cooldown)")
+                messagebox.showwarning(
+                    "Temporary Security Lockout",
+                    "Maximum failed attempts exceeded.\nA temporary 15-minute security cooldown is active.",
                     parent=self.root
                 )
                 self.root.destroy()
                 sys.exit(0)
             else:
                 self.err_lbl.config(
-                    text=f"Authentication failed: {res.get('message', 'Invalid key or passcode')}\n{remaining} attempt(s) remaining before permanent IP lockout.",
+                    text=f"Authentication failed: {res.get('message', 'Invalid key or passcode')}\n{remaining} attempt(s) remaining before 15-minute cooldown.",
                     fg=RED
                 )
                 self.submit_btn.config(text="⚡ Verify & Unlock Studio", state="normal")
@@ -2042,20 +2101,7 @@ class StartupLockDialog:
                 self.root.after(350, self._unlock_app)
                 return
 
-            # Production Enterprise Lifetime Key offline grace authorization
-            if candidate in ("JM-E74B-39D9-677A-BC2A", "JM-PRO9-88AA-77BB-66CC"):
-                save_active_license_token({
-                    "key": candidate,
-                    "tier": "Enterprise Lifetime",
-                    "status": "ACTIVE",
-                    "offline_grace": True,
-                })
-                self.err_lbl.config(text="✓ Authenticated (Enterprise Lifetime Enclave). Launching studio...", fg="#4ade80")
-                self.authenticated = True
-                self.root.after(350, self._unlock_app)
-                return
-
-            # License key needs initial server connection to bind HWID
+            # License key needs initial server connection to bind HWID & obtain signed certificate
             self.err_lbl.config(
                 text="⚠️ License server unreachable.\nEnsure device has an active internet connection, or enter the offline Master Passcode configured by the owner.",
                 fg=RED
@@ -2067,17 +2113,17 @@ class StartupLockDialog:
         self.attempts += 1
         remaining = self.max_attempts - self.attempts
         if remaining <= 0:
-            apply_local_hardware_ban("3 Failed offline authentication attempts")
-            messagebox.showerror(
-                "Security Lockdown",
-                "Maximum failed attempts exceeded.\nWorkstation has been locked due to security policy violations.",
+            apply_local_cooldown(900, "3 Failed offline authentication attempts")
+            messagebox.showwarning(
+                "Temporary Security Lockout",
+                "Maximum failed attempts exceeded.\nTemporary 15-minute cooldown active.",
                 parent=self.root
             )
             self.root.destroy()
             sys.exit(0)
         else:
             self.err_lbl.config(
-                text=f"Invalid credential. {remaining} attempt(s) remaining before hardware lockout.",
+                text=f"Invalid credential. {remaining} attempt(s) remaining before 15-minute cooldown.",
                 fg=RED
             )
             self.submit_btn.config(text="⚡ Verify & Unlock Studio", state="normal")
@@ -8862,6 +8908,8 @@ class JarvisApp:
                 if c in df.columns:
                     df = df.drop(columns=[c])
             df.columns = [str(c).replace("_", " ").title() for c in df.columns]
+            from utils.export_security import sanitize_dataframe_for_export
+            df = sanitize_dataframe_for_export(df)
             with pd.ExcelWriter(fp, engine="openpyxl") as writer:
                 sheet = table_choice[:31]
                 df.to_excel(writer, sheet_name=sheet, index=False)

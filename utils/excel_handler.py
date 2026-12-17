@@ -6,6 +6,7 @@ import os
 import pandas as pd
 from datetime import datetime
 from utils.db_handler import save_coordinate_results
+from utils.export_security import sanitize_dataframe_for_export
 
 
 OUTPUT_FILE       = "data.xlsx"       # default fallback
@@ -88,8 +89,9 @@ def save_to_excel(results: list, filepath: str = OUTPUT_FILE) -> None:
         combined_df = new_df
         print(f"📄 Creating new output file: {filepath}")
 
+    safe_df = sanitize_dataframe_for_export(combined_df)
     with pd.ExcelWriter(filepath, engine="openpyxl", mode="w") as writer:
-        combined_df.to_excel(writer, sheet_name=SHEET_NAME, index=False)
+        safe_df.to_excel(writer, sheet_name=SHEET_NAME, index=False)
         worksheet = writer.sheets[SHEET_NAME]
         for col in worksheet.columns:
             max_len = max(

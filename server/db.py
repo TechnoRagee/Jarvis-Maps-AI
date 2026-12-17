@@ -7,19 +7,34 @@ Provides ACID safety, rolling online SQLite backups, and backward-compatible dat
 """
 
 import os
+import re
 import json
 import sqlite3
-import shutil
 import logging
 from datetime import datetime
+
+try:
+    from server.config import hash_secret, is_leaked_passcode
+except ImportError:
+    from config import hash_secret, is_leaked_passcode
 
 logger = logging.getLogger("JarvisDB")
 
 CURRENT_SCHEMA_VERSION = 1
 
+_PASSCODE_IN_LOG = re.compile(r"(passcode updated to:\s*).*", re.IGNORECASE)
+
+
+def redact_audit_details(details: str) -> str:
+    """Old log entries stored the new master passcode in plaintext; never expose or keep it."""
+    return _PASSCODE_IN_LOG.sub(lambda m: m.group(1) + "[redacted]", details or "")
+
 
 def get_db_connection(db_path: str) -> sqlite3.Connection:
     """Creates a configured connection to the SQLite database with WAL mode."""
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -102,13 +117,30 @@ def init_schema(conn: sqlite3.Connection):
             );
         """)
 
+        # Migrate any existing plaintext non-leaked passcode to PBKDF2 hash and scrub leaked ones
+        _upgrade_legacy_passcode_row(conn)
+
+
+def _upgrade_legacy_passcode_row(conn: sqlite3.Connection):
+    """Upgrades legacy plaintext master_passcode rows to salted PBKDF2 hashes, purging leaked defaults."""
+    row = conn.execute("SELECT value FROM app_config WHERE key = 'master_passcode'").fetchone()
+    if row:
+        val = str(row["value"] or "").strip()
+        if val and not is_leaked_passcode(val):
+            existing_hash = conn.execute("SELECT value FROM app_config WHERE key = 'master_passcode_hash'").fetchone()
+            if not existing_hash:
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_config (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("master_passcode_hash", hash_secret(val), datetime.utcnow().isoformat()),
+                )
+        conn.execute("DELETE FROM app_config WHERE key = 'master_passcode'")
+
 
 def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str) -> dict:
     """
     Transactionally migrates legacy license_db.json into SQLite.
     Restart-safe: checks schema_migrations table first.
-    Never modifies or deletes the source JSON file.
-    Verifies record counts strictly before committing.
+    Never imports plaintext leaked master passcodes unless JARVIS_ALLOW_LEGACY_JSON_PASSCODE=1.
     """
     cur = conn.cursor()
     cur.execute("SELECT version FROM schema_migrations WHERE version = ?", (CURRENT_SCHEMA_VERSION,))
@@ -116,12 +148,11 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
         logger.info("Database already at schema version %s. Migration skipped.", CURRENT_SCHEMA_VERSION)
         return {"status": "skipped", "reason": "already_migrated"}
 
-    if not os.path.isfile(json_source_path):
-        # Fresh installation with no prior JSON database
+    if not json_source_path or not os.path.isfile(json_source_path):
         with conn:
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at, details) VALUES (?, ?, ?)",
-                (CURRENT_SCHEMA_VERSION, datetime.utcnow().isoformat(), "Fresh installation initialization")
+                (CURRENT_SCHEMA_VERSION, datetime.utcnow().isoformat(), "Fresh installation initialization"),
             )
         return {"status": "initialized", "reason": "fresh_install"}
 
@@ -132,11 +163,13 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
     json_blocked_ips = data.get("blocked_ips", {})
     json_blocked_hwids = data.get("blocked_hwids", {})
     json_audit_logs = data.get("audit_logs", [])
-    master_passcode = data.get("master_passcode", "Jarvis2026!")
 
-    # Begin atomic transaction
+    allow_legacy_passcode = os.getenv("JARVIS_ALLOW_LEGACY_JSON_PASSCODE", "").strip() == "1"
+    raw_passcode = str(data.get("master_passcode") or "").strip() if allow_legacy_passcode else ""
+    if raw_passcode and is_leaked_passcode(raw_passcode):
+        raw_passcode = ""
+
     with conn:
-        # 1. Licenses
         for key, lic in json_licenses.items():
             bound_hwids_json = json.dumps(lic.get("bound_hwids", []))
             conn.execute("""
@@ -155,10 +188,9 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
                 lic.get("notes", ""),
                 lic.get("client_name", ""),
                 lic.get("preset", ""),
-                lic.get("duration_display", "")
+                lic.get("duration_display", ""),
             ))
 
-        # 2. Blocked IPs
         for ip, item in json_blocked_ips.items():
             if isinstance(item, dict):
                 blocked_at = item.get("blocked_at", datetime.utcnow().isoformat())
@@ -175,7 +207,6 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
                 VALUES (?, ?, ?, ?, ?)
             """, (ip, blocked_at, reason, attempts, expires_at))
 
-        # 3. Blocked HWIDs
         for hwid, item in json_blocked_hwids.items():
             if isinstance(item, dict):
                 blocked_at = item.get("blocked_at", datetime.utcnow().isoformat())
@@ -190,7 +221,6 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
                 VALUES (?, ?, ?, ?)
             """, (hwid, blocked_at, reason, last_ip))
 
-        # 4. Audit logs
         for log in json_audit_logs:
             conn.execute("""
                 INSERT INTO audit_logs (timestamp, event, ip, hwid, details)
@@ -200,16 +230,15 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
                 log.get("event", "UNKNOWN"),
                 log.get("ip", ""),
                 log.get("hwid", ""),
-                log.get("details", "")
+                redact_audit_details(log.get("details", "")),
             ))
 
-        # 5. App config & master passcode
-        conn.execute("""
-            INSERT OR REPLACE INTO app_config (key, value, updated_at)
-            VALUES (?, ?, ?)
-        """, ("master_passcode", master_passcode, datetime.utcnow().isoformat()))
+        if raw_passcode:
+            conn.execute("""
+                INSERT OR REPLACE INTO app_config (key, value, updated_at)
+                VALUES (?, ?, ?)
+            """, ("master_passcode_hash", hash_secret(raw_passcode), datetime.utcnow().isoformat()))
 
-        # Verify Record Counts strictly before marking migration completed
         count_lic = conn.execute("SELECT COUNT(*) FROM licenses").fetchone()[0]
         count_hwid = conn.execute("SELECT COUNT(*) FROM blocked_hwids").fetchone()[0]
         count_logs = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
@@ -221,25 +250,26 @@ def migrate_from_json_if_needed(conn: sqlite3.Connection, json_source_path: str)
         if count_logs != len(json_audit_logs):
             raise ValueError(f"Audit log count mismatch: expected {len(json_audit_logs)}, got {count_logs}")
 
-        # Mark migration successful
         conn.execute("""
             INSERT INTO schema_migrations (version, applied_at, details)
             VALUES (?, ?, ?)
         """, (
             CURRENT_SCHEMA_VERSION,
             datetime.utcnow().isoformat(),
-            f"Migrated {count_lic} licenses, {count_hwid} blocked HWIDs, {count_logs} logs from JSON."
+            f"Migrated {count_lic} licenses, {count_hwid} blocked HWIDs, {count_logs} logs from JSON.",
         ))
 
-    logger.info("Successfully migrated %d licenses, %d blocked HWIDs, %d audit logs to SQLite.",
-                count_lic, count_hwid, count_logs)
+    logger.info(
+        "Successfully migrated %d licenses, %d blocked HWIDs, %d audit logs to SQLite.",
+        count_lic, count_hwid, count_logs,
+    )
 
     return {
         "status": "success",
         "migrated_licenses": count_lic,
         "migrated_blocked_hwids": count_hwid,
         "migrated_audit_logs": count_logs,
-        "master_passcode_preserved": bool(master_passcode)
+        "master_passcode_preserved": bool(raw_passcode),
     }
 
 
@@ -257,7 +287,6 @@ def backup_sqlite_database(source_conn: sqlite3.Connection, backup_dir: str, max
         source_conn.backup(target_conn, pages=100)
     target_conn.close()
 
-    # Clean up older backups exceeding max_backups
     existing = sorted([
         os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
         if f.startswith("licenses_backup_") and f.endswith(".db")

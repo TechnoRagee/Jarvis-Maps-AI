@@ -714,9 +714,12 @@ class BulkRunner:
         else:
             merged = merged.drop_duplicates(keep="first")
 
+        from utils.export_security import sanitize_dataframe_for_export
+        safe_merged = sanitize_dataframe_for_export(merged)
+
         # ── 1. Create Per-District Separate Workbooks in districts/ (Rule 5 & Requirement 3) ──
-        if "Area" in merged.columns:
-            for area_val, district_df in merged.groupby("Area"):
+        if "Area" in safe_merged.columns:
+            for area_val, district_df in safe_merged.groupby("Area"):
                 safe_area_name = _safe_filename(area_val, "district")
                 dist_file = self.districts_dir / f"{safe_area_name}_results.xlsx"
                 try:
@@ -731,15 +734,15 @@ class BulkRunner:
 
         with pd.ExcelWriter(final_excel, engine="openpyxl") as writer:
             # Sheet 1: All results for this run
-            merged.to_excel(writer, sheet_name="All Results", index=False)
+            safe_merged.to_excel(writer, sheet_name="All Results", index=False)
             ws_all = writer.sheets["All Results"]
             ws_all.freeze_panes = "A2"
             ws_all.auto_filter.ref = ws_all.dimensions
 
             # Sheets 2..N: Individual district sheets
-            if "Area" in merged.columns:
+            if "Area" in safe_merged.columns:
                 seen_sheets = {"all results"}
-                for area_val, district_df in merged.groupby("Area"):
+                for area_val, district_df in safe_merged.groupby("Area"):
                     sheet_title = str(area_val).strip()[:28] or "District"
                     counter = 1
                     base_title = sheet_title

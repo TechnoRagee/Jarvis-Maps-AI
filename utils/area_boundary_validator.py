@@ -770,7 +770,9 @@ def export_validated_to_excel(
             "Google Maps URL": r.get("google_maps_url", ""),
         })
 
-    df = pd.DataFrame(rows)
+    from utils.export_security import sanitize_dataframe_for_export
+
+    df = sanitize_dataframe_for_export(pd.DataFrame(rows))
     sheet_name = "Validated Boundaries" if only_validated else "Area Validation"
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
@@ -797,6 +799,7 @@ def export_validated_to_csv(
     Export validated area records to CSV.
     """
     import csv
+    from utils.export_security import sanitize_row_for_export
     target_records = [r for r in records if r.get("has_boundary") is True] if only_validated else records
 
     headers = [
@@ -812,7 +815,7 @@ def export_validated_to_csv(
         for r in target_records:
             b_info = r.get("boundary_info") or {}
             pts_cnt = _format_points_count(b_info.get("polygon_points")) if r.get("has_boundary") else 0
-            writer.writerow([
+            writer.writerow(sanitize_row_for_export([
                 r.get("name", ""),
                 r.get("parent_area", ""),
                 r.get("type", "Area"),
@@ -826,7 +829,7 @@ def export_validated_to_csv(
                 b_info.get("kml_path", ""),
                 b_info.get("kmz_path", ""),
                 r.get("google_maps_url", ""),
-            ])
+            ]))
 
     return output_path
 

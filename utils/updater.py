@@ -2,11 +2,12 @@
 updater.py
 ----------
 Jarvis Maps AI — In-App Update Checker & 1-Click Installer Engine.
-Checks the live Vercel manifest (version.json) on startup / manual click,
-downloads the latest Setup .EXE with live progress, verifies integrity,
-and upgrades the installed app in-place before relaunching.
+Checks the live Vercel manifest (version.json), enforces HTTPS + trusted hosts,
+verifies mandatory SHA-256 checksums (and optional Ed25519 manifest signatures),
+and upgrades the installed app cleanly.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -17,17 +18,84 @@ import tempfile
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
+import urllib.parse
 import webbrowser
 
 import certifi
 import requests
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
 
-CURRENT_VERSION = "1.1.0"
+CURRENT_VERSION = "1.1.1"
 DEFAULT_UPDATE_URL = os.getenv(
     "JARVIS_UPDATE_URL",
     "https://jarvis-maps-ai.vercel.app/version.json",
 )
 FALLBACK_DOWNLOAD_PAGE = "https://jarvis-maps-ai.vercel.app/#download"
+
+TRUSTED_UPDATE_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "jarvis-maps-ai.vercel.app",
+})
+
+# Dedicated offline release signing public key (separate from license server key)
+RELEASE_PUBLIC_KEY_B64 = "hQk1FtFQ13CmFHPDeW+rDZ3IW3P9vttHUWqa8kTNCu0="
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_trusted_https_url(url: str, *, allow_any_host: bool = False) -> bool:
+    """Validates that a URL uses HTTPS and (unless disabled) targets an allowlisted release host."""
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if allow_any_host:
+        return True
+    extra = {
+        h.strip().lower()
+        for h in os.getenv("JARVIS_TRUSTED_UPDATE_HOSTS", "").split(",")
+        if h.strip()
+    }
+    return host in (TRUSTED_UPDATE_HOSTS | extra)
+
+
+def verify_manifest_signature(manifest: dict) -> tuple[bool, str]:
+    """
+    Strictly verifies the mandatory Ed25519 signature of a version manifest.
+    Signed canonical object: {"latest_version", "download_url", "sha256"}.
+    """
+    sig_b64 = str(manifest.get("signature") or "").strip()
+    if not sig_b64:
+        return False, "Update manifest is missing a cryptographic signature."
+
+    b64_key = RELEASE_PUBLIC_KEY_B64
+    if not getattr(sys, "frozen", False):
+        override = os.getenv("JARVIS_RELEASE_PUBLIC_KEY", "").strip()
+        if override:
+            b64_key = override
+
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(b64_key))
+        signed_payload = {
+            "latest_version": str(manifest.get("latest_version") or "").strip(),
+            "download_url": str(manifest.get("download_url") or "").strip(),
+            "sha256": str(manifest.get("sha256") or "").strip().lower(),
+        }
+        canonical = json.dumps(signed_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        pub.verify(base64.b64decode(sig_b64), canonical)
+        return True, ""
+    except (InvalidSignature, ValueError, Exception):
+        return False, "Update manifest signature verification failed."
 
 
 def parse_version_tuple(version_str: str) -> tuple:
@@ -44,8 +112,10 @@ def is_version_newer(latest_version: str, current_version: str = CURRENT_VERSION
 
 
 def fetch_version_manifest(manifest_url: str = None, timeout: float = 6.0) -> dict | None:
-    """Synchronously fetch the online version manifest JSON from Vercel/server."""
+    """Synchronously fetch the online version manifest JSON over HTTPS."""
     url = manifest_url or DEFAULT_UPDATE_URL
+    if not _is_trusted_https_url(url, allow_any_host=not getattr(sys, "frozen", False)):
+        return None
     try:
         resp = requests.get(
             url,
@@ -80,21 +150,31 @@ def check_for_updates_async(root: tk.Tk, on_result, manifest_url: str = None, si
                 "silent": silent_if_latest,
             }
         else:
-            latest_ver = manifest.get("latest_version", CURRENT_VERSION)
-            update_avail = is_version_newer(latest_ver, CURRENT_VERSION)
-            res = {
-                "success": True,
-                "update_available": update_avail,
-                "current_version": CURRENT_VERSION,
-                "latest_version": latest_ver,
-                "release_name": manifest.get("release_name", f"Jarvis Maps AI v{latest_ver}"),
-                "release_date": manifest.get("release_date", ""),
-                "download_url": manifest.get("download_url", FALLBACK_DOWNLOAD_PAGE),
-                "sha256": str(manifest.get("sha256") or "").strip().lower(),
-                "changelog": manifest.get("changelog", []),
-                "critical": manifest.get("critical", False),
-                "silent": silent_if_latest,
-            }
+            sig_ok, sig_err = verify_manifest_signature(manifest)
+            if not sig_ok:
+                res = {
+                    "success": False,
+                    "update_available": False,
+                    "current_version": CURRENT_VERSION,
+                    "message": sig_err,
+                    "silent": silent_if_latest,
+                }
+            else:
+                latest_ver = manifest.get("latest_version", CURRENT_VERSION)
+                update_avail = is_version_newer(latest_ver, CURRENT_VERSION)
+                res = {
+                    "success": True,
+                    "update_available": update_avail,
+                    "current_version": CURRENT_VERSION,
+                    "latest_version": latest_ver,
+                    "release_name": manifest.get("release_name", f"Jarvis Maps AI v{latest_ver}"),
+                    "release_date": manifest.get("release_date", ""),
+                    "download_url": manifest.get("download_url", FALLBACK_DOWNLOAD_PAGE),
+                    "sha256": str(manifest.get("sha256") or "").strip().lower(),
+                    "changelog": manifest.get("changelog", []),
+                    "critical": manifest.get("critical", False),
+                    "silent": silent_if_latest,
+                }
 
         try:
             if root and root.winfo_exists():
@@ -106,15 +186,12 @@ def check_for_updates_async(root: tk.Tk, on_result, manifest_url: str = None, si
 
 
 def open_website_download(url: str = None):
-    """Launch the user's default web browser to the download URL/portal."""
-    target_url = url or FALLBACK_DOWNLOAD_PAGE
+    """Launch the user's default web browser to a safe HTTPS download URL/portal."""
+    target_url = url if _is_trusted_https_url(url or "") else FALLBACK_DOWNLOAD_PAGE
     try:
         webbrowser.open_new_tab(target_url)
     except Exception:
-        try:
-            os.system(f'start "" "{target_url}"')
-        except Exception:
-            pass
+        pass
 
 
 def download_installer(
@@ -126,9 +203,17 @@ def download_installer(
     cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """
-    Stream the installer EXE to `dest_path`, verifying PE magic bytes and optional SHA-256.
+    Stream the installer EXE to `dest_path`, enforcing HTTPS, trusted host,
+    PE magic bytes, and a mandatory valid SHA-256 checksum.
     Returns (success, error_message).
     """
+    clean_sha = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.match(clean_sha):
+        return False, "Missing or invalid SHA-256 checksum — update aborted for safety."
+
+    if not _is_trusted_https_url(download_url):
+        return False, "Untrusted or non-HTTPS download URL — update aborted for safety."
+
     try:
         with requests.get(
             download_url,
@@ -140,6 +225,9 @@ def download_installer(
         ) as resp:
             if resp.status_code != 200:
                 return False, f"Download failed (HTTP {resp.status_code})."
+
+            if not _is_trusted_https_url(resp.url):
+                return False, "Redirected to untrusted or non-HTTPS host — update aborted."
 
             total_bytes = int(resp.headers.get("Content-Length", 0) or 0)
             downloaded = 0
@@ -158,20 +246,31 @@ def download_installer(
                         progress_callback(downloaded, total_bytes)
 
         if downloaded < 1024 * 100:
+            _safe_remove(dest_path)
             return False, "Downloaded file is unexpectedly small — check the release URL."
 
         with open(dest_path, "rb") as f:
             if f.read(2) != b"MZ":
+                _safe_remove(dest_path)
                 return False, "Downloaded file is not a valid Windows executable (.exe)."
 
-        if expected_sha256:
-            actual_sha = sha.hexdigest().lower()
-            if actual_sha != expected_sha256.lower():
-                return False, "Checksum mismatch — update aborted for safety."
+        actual_sha = sha.hexdigest().lower()
+        if actual_sha != clean_sha:
+            _safe_remove(dest_path)
+            return False, "Checksum mismatch — update aborted for safety."
 
         return True, ""
     except Exception as exc:
+        _safe_remove(dest_path)
         return False, str(exc)[:140]
+
+
+def _safe_remove(path: str):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
 
 
 def launch_silent_upgrade(installer_path: str, app_root: tk.Tk | None = None):
@@ -196,7 +295,6 @@ def launch_silent_upgrade(installer_path: str, app_root: tk.Tk | None = None):
                 pass
         os._exit(0)
     else:
-        # Development mode: open standard interactive installer
         subprocess.Popen([installer_path])
 
 
@@ -256,7 +354,7 @@ class UpdateNotificationDialog:
         tk.Label(
             badge_box,
             text=f"Current: v{curr_v}   ➜   Latest: v{latest_v}   •   Released: {rel_date}",
-            font=("Consolas", 10, "bold"), bg="#1f2937", fg="#38bdf8"
+            font=("Consolas", 10, "bold"), bg="#1f2937", fg="#38bdf8",
         ).pack(anchor="w")
 
         tk.Label(card, text="What's New in this Release:", font=("Segoe UI", 10, "bold"), bg="#111827", fg="#e5e7eb").pack(anchor="w", pady=(0, 6))
@@ -274,7 +372,6 @@ class UpdateNotificationDialog:
             tk.Label(row, text="•", font=("Segoe UI", 10, "bold"), bg="#0d1117", fg="#34d399").pack(side="left", padx=(0, 6), anchor="n")
             tk.Label(row, text=item, font=("Segoe UI", 9), bg="#0d1117", fg="#d1d5db", wraplength=430, justify="left").pack(side="left", fill="x", expand=True)
 
-        # Download progress bar & status (hidden text until started)
         self.progress_lbl = tk.Label(card, text="", font=("Segoe UI", 9), bg="#111827", fg="#38bdf8", anchor="w")
         self.progress_lbl.pack(fill="x", pady=(0, 4))
 
@@ -322,6 +419,12 @@ class UpdateNotificationDialog:
         if not str(download_url).lower().endswith(".exe"):
             open_website_download(download_url)
             self.dialog.destroy()
+            return
+        if not _SHA256_RE.match(str(expected_sha or "").strip()):
+            self.progress_lbl.config(
+                text="❌ Update manifest missing valid SHA-256 checksum — aborted for safety.",
+                fg="#fb7185",
+            )
             return
 
         self._downloading = True

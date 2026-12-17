@@ -4,8 +4,26 @@ services:
     runtime: python
     buildCommand: "pip install -r server/requirements.txt"
     startCommand: "python server/license_server.py"
+    # IMPORTANT: Render's 'free' plan uses an ephemeral filesystem — SQLite data
+    # (new keys, bound HWIDs, revocations) will reset on restart/deploy.
+    # Upgrade to 'starter' and uncomment the disk + JARVIS_DATA_DIR below for persistence.
     plan: free
+    # plan: starter
+    # disk:
+    #   name: jarvis-license-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
+      - key: JARVIS_TRUST_PROXY
+        value: "1"
+      # - key: JARVIS_DATA_DIR
+      #   value: /var/data
+      - key: JARVIS_ADMIN_KEY
+        sync: false
+      - key: JARVIS_MASTER_PASSCODE
+        sync: false
+      - key: JARVIS_SIGNING_PRIVATE_KEY
+        sync: false

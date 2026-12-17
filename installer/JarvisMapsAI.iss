@@ -4,7 +4,7 @@
 ; ==============================================================
 
 #define MyAppName "Jarvis Maps AI"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "Jarvis Spatial Intelligence"
 #define MyAppURL "http://localhost:8080"
 #define MyAppExeName "JarvisMapsAI.exe"
@@ -29,7 +29,7 @@ AllowNoIcons=yes
 
 ; Destination of the compiled single setup installer
 OutputDir=..\dist
-OutputBaseFilename=JarvisMapsAI_Setup_v1.1
+OutputBaseFilename=JarvisMapsAI_Setup_v1.1.1
 SetupIconFile={#AssetsDir}\app_icon.ico
 UninstallDisplayIcon={app}\assets\app_icon.ico
 

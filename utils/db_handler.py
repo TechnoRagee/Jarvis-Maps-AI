@@ -1287,69 +1287,103 @@ def set_setting(key: str, value: str) -> bool:
         return False
 
 
+PBKDF2_PREFIX = "pbkdf2_sha256"
+PBKDF2_ITERATIONS = 600_000
+MIN_MASTER_PASSWORD_LEN = 8
+MIN_RECOVERY_KEY_LEN = 12
+
+
 def _hash_password(password: str, salt: str = None) -> str:
-    """Generates a secure salted SHA-256 hash."""
+    """Generates a slow salted PBKDF2-HMAC-SHA256 password hash."""
     salt = salt or secrets.token_hex(16)
-    hashed = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-    return f"{salt}:{hashed}"
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        PBKDF2_ITERATIONS,
+    )
+    return f"{PBKDF2_PREFIX}${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
 
 
-DEFAULT_MASTER_PASSWORD_HASH = "e7adbcdef11f1f2b08188a6480fbdb87:838ab3b2b3094dc6ee7fb839cc6ed94e602c958b9a9119605ddc5fc006292c0b"  # Jarvis2026!
+def _verify_hashed_secret(candidate: str, stored: str) -> tuple[bool, bool]:
+    """
+    Verifies a candidate against stored PBKDF2 or legacy salted SHA-256 hash.
+    Returns (is_valid, needs_upgrade).
+    """
+    if not candidate or not stored or stored == "RESET_PENDING":
+        return False, False
+    if stored.startswith(f"{PBKDF2_PREFIX}$"):
+        parts = stored.split("$")
+        if len(parts) != 4:
+            return False, False
+        _, iter_str, salt, expected_hex = parts
+        try:
+            iterations = int(iter_str)
+        except ValueError:
+            return False, False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            candidate.encode("utf-8"),
+            salt.encode("utf-8"),
+            iterations,
+        )
+        return secrets.compare_digest(expected_hex, dk.hex()), iterations < PBKDF2_ITERATIONS
+    if ":" in stored:
+        salt, expected_hash = stored.split(":", 1)
+        candidate_hash = hashlib.sha256((salt + candidate).encode("utf-8")).hexdigest()
+        return secrets.compare_digest(expected_hash, candidate_hash), True
+    return False, False
 
 
 def has_master_password() -> bool:
-    """Returns True if master password is set or default is active, False if reset is pending."""
+    """
+    Returns True if an offline master password has been configured.
+    Returns False on a fresh install or after a reset, meaning the owner must set one.
+    There is no built-in default password.
+    """
     try:
         stored = get_setting("master_password_hash")
-        if stored == "RESET_PENDING":
-            return False
     except Exception:
-        pass
-    return True
+        return True  # cannot read settings: do not open first-time setup
+    return bool(stored) and stored != "RESET_PENDING"
 
 
 def set_master_password(password: str) -> bool:
-    """Sets or resets the master password."""
-    if not password or len(password.strip()) < 3:
+    """Sets or resets the master password (minimum 8 characters)."""
+    if not password or len(password.strip()) < MIN_MASTER_PASSWORD_LEN:
         return False
     hashed = _hash_password(password.strip())
     return set_setting("master_password_hash", hashed)
 
 
 def verify_master_password(password: str) -> bool:
-    """Verifies candidate password against stored or default salted hash, accepting both Jarvis2026! and Vareen2608."""
+    """Verifies the candidate against the locally stored salted hash, upgrading legacy hashes."""
     cand = (password or "").strip()
-    if cand in ("Jarvis2026!", "Vareen2608"):
-        return True
+    if not cand:
+        return False
     try:
         stored = get_setting("master_password_hash")
     except Exception:
-        stored = None
-    if stored == "RESET_PENDING":
         return False
-    target = stored or DEFAULT_MASTER_PASSWORD_HASH
-    if not target or ":" not in target:
-        return False
-    salt, expected_hash = target.split(":", 1)
-    candidate_hash = hashlib.sha256((salt + cand).encode("utf-8")).hexdigest()
-    return secrets.compare_digest(expected_hash, candidate_hash)
-
+    ok, needs_upgrade = _verify_hashed_secret(cand, stored or "")
+    if ok and needs_upgrade:
+        set_setting("master_password_hash", _hash_password(cand))
+    return ok
 
 
 def change_master_password(old_password: str, new_password: str) -> tuple[bool, str]:
     """Validates old password and sets new password if valid."""
     if not has_master_password():
-        # First time setup
-        if not new_password or len(new_password.strip()) < 3:
-            return False, "New password must be at least 3 characters long."
+        if not new_password or len(new_password.strip()) < MIN_MASTER_PASSWORD_LEN:
+            return False, f"New password must be at least {MIN_MASTER_PASSWORD_LEN} characters long."
         set_master_password(new_password)
         return True, "Master password created successfully."
 
     if not verify_master_password(old_password):
         return False, "Current password is incorrect."
 
-    if not new_password or len(new_password.strip()) < 3:
-        return False, "New password must be at least 3 characters long."
+    if not new_password or len(new_password.strip()) < MIN_MASTER_PASSWORD_LEN:
+        return False, f"New password must be at least {MIN_MASTER_PASSWORD_LEN} characters long."
 
     if old_password == new_password:
         return False, "New password must be different from the current password."
@@ -1363,27 +1397,21 @@ def reset_master_password() -> bool:
     return set_setting("master_password_hash", "RESET_PENDING")
 
 
-
-DEFAULT_OWNER_RECOVERY_KEY = "JARVIS-OWNER-ADMIN-2026"
-
-
 def set_owner_recovery_key(key: str) -> bool:
-    """Sets a custom hashed owner recovery key."""
-    if not key or len(key.strip()) < 4:
+    """Sets a custom hashed owner recovery key (minimum 12 characters)."""
+    if not key or len(key.strip()) < MIN_RECOVERY_KEY_LEN:
         return False
     hashed = _hash_password(key.strip())
     return set_setting("owner_recovery_key_hash", hashed)
 
 
 def verify_owner_recovery_key(candidate: str) -> bool:
-    """Verifies candidate recovery key against stored or default owner key."""
+    """Verifies the candidate against the stored owner recovery key, upgrading legacy hashes."""
     if not candidate:
         return False
     candidate = candidate.strip()
     stored = get_setting("owner_recovery_key_hash")
-    if stored and ":" in stored:
-        salt, expected_hash = stored.split(":", 1)
-        cand_hash = hashlib.sha256((salt + candidate).encode("utf-8")).hexdigest()
-        return secrets.compare_digest(expected_hash, cand_hash)
-    return secrets.compare_digest(candidate, DEFAULT_OWNER_RECOVERY_KEY)
-
+    ok, needs_upgrade = _verify_hashed_secret(candidate, stored or "")
+    if ok and needs_upgrade:
+        set_setting("owner_recovery_key_hash", _hash_password(candidate))
+    return ok
