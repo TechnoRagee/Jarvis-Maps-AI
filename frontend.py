@@ -2086,24 +2086,18 @@ class StartupLockDialog:
                 self.pass_entry.delete(0, tk.END)
                 return
 
-        # 2. Offline fallback if server is unreachable
+        # 2. Offline fallback if server is unreachable (Ed25519-signed certificate ONLY)
         if status == "offline":
-            if verify_master_password(candidate):
-                self.err_lbl.config(text="✓ Authenticated (Offline Enclave). Launching studio...", fg="#4ade80")
-                self.authenticated = True
-                self.root.after(350, self._unlock_app)
-                return
-
             cached = get_cached_license()
             if cached and cached.get("key") == candidate:
-                self.err_lbl.config(text="✓ Authenticated (Offline Enclave). Launching studio...", fg="#4ade80")
+                self.err_lbl.config(text="✓ Authenticated (Signed Offline Lease). Launching studio...", fg="#4ade80")
                 self.authenticated = True
                 self.root.after(350, self._unlock_app)
                 return
 
-            # License key needs initial server connection to bind HWID & obtain signed certificate
+            # No local DB password fallback: initial activation & expired leases require server verification
             self.err_lbl.config(
-                text="⚠️ License server unreachable.\nEnsure device has an active internet connection, or enter the offline Master Passcode configured by the owner.",
+                text="⚠️ License server unreachable.\nConnect to the internet to activate your license or renew your 14-day offline certificate.",
                 fg=RED
             )
             self.submit_btn.config(text="⚡ Verify & Unlock Studio", state="normal")

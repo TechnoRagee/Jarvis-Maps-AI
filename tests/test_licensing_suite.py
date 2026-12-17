@@ -378,8 +378,16 @@ def run_all_tests():
                 pass
             print("[PASS] Test 15: Spreadsheet & CSV formula injection sanitized while preserving coordinates.")
 
+            # 16. Verify frontend offline auth no longer accepts local jarvis_maps.db master_password_hash
+            with open("frontend.py", "r", encoding="utf-8") as ff:
+                frontend_src = ff.read()
+            assert "if verify_master_password(candidate):" not in frontend_src, (
+                "Offline local master password bypass must be removed from frontend.py!"
+            )
+            print("[PASS] Test 16: Offline local DB master password bypass absent from frontend.py.")
+
             print("=" * 64)
-            print("  ALL 15 SECURITY & REGRESSION TESTS PASSED!")
+            print("  ALL 16 SECURITY & REGRESSION TESTS PASSED!")
             print("=" * 64)
         finally:
             httpd.shutdown()
