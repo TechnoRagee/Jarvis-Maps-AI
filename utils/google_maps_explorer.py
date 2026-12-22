@@ -24,7 +24,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import TimeoutException
 
 from automation.maps_bot import setup_driver
-from utils.amenity_finder import _HARVEST_JS, _extract_coords, _strip_leading_rating
+from utils.amenity_finder import _extract_coords
 
 # Blocklist of commercial businesses/amenities that should NOT be treated as areas
 POI_BLOCKLIST = {
@@ -66,10 +66,61 @@ NAME_BLOCKLIST_RE = re.compile(
     r"service apartments?|serviced apartments?|suites|hotel|guest ?house|hostel|pg|"
     r"rent|rental|for sale|printing|workshop|calculator|template|photos|reviews|"
     r"capcut|kaise|banaen|near me|places to visit|places near|areas near|sectors near|"
-    r"list of|pin ?code|census|video|today|location|pocket money|pocket books?"
+    r"list of|pin ?code|census|video|today|location|pocket money|pocket books?|"
+    # businesses / institutions that borrow a locality name
+    r"store|showroom|boutique|packers|movers|retails?|enterprises?|traders|kitchen|restaurant|"
+    r"cafe|dhaba|junction|real estate|realty|sales gallery|bses|vidyalaya|"
+    r"legal services|arogya|dispensary|mandir|masjid|gurudwara|church|basketball|mela ground|"
+    r"power house|lenskart|smartglasses|gmbh|cooperation|charitable|foundation|trust|ngo|"
+    r"education society|transport department|department|authority|kendra|gallery|"
+    r"entry gate|main gate|event|events|banquet|venue"
     r")\b",
     re.I,
 )
+
+# Private homes, people and house / flat addresses are never areas
+_HOUSE_WORD_RE = re.compile(
+    r"\b(house|home|ghar|residence|mansion|niwas|kothi|villa|bhawan|bhavan|cottage|bungalow)\b", re.I)
+_PERSON_MARK_RE = re.compile(
+    r"\b(h\.?\s?no|house\s?no|flat\s?no|quarter\s?no|quater\s?no|qtr\.?\s?no|plot\s?no|gali\s?no|"
+    r"w/o|s/o|d/o|smt|shri)\b\.?|\b(mr|mrs|ms|dr)\.\s", re.I)
+_POSSESSIVE_RE = re.compile(r"\w['’]s\b", re.I)
+_ADDRESS_START_RE = re.compile(
+    r"^\s*([A-Za-z]{0,3})[-\s]?(\d+)([A-Za-z]?)((?:\s*[-/]\s*[A-Za-z]?\d+[A-Za-z]?)*)\s*(,)?")
+# Words that make a name a recognisable residential place (society, colony, enclave ...)
+_RESIDENTIAL_NAME_RE = re.compile(
+    r"\b(apartments?|appartments?|apartmment|society|cghs|c\.g\.h\.s|flats|residency|heights|towers?|"
+    r"enclave|colony|nagar|vihar|kunj|niketan|estates?|greens|gardens?|homes|complex|block|"
+    r"pocket|sector|phase|puram|puri|bagh|park|township|residential|quarters|awas|court|"
+    r"villas|midtown|apartmentsp|co-?operative)\b", re.I)
+# Words that make a name a locality on their own
+_LOCALITY_NAME_RE = re.compile(
+    r"\b(sector|block|pocket|phase|enclave|colony|vihar|nagar|kunj|puri|puram|bagh|basti|"
+    r"village|extension|extn|layout|hills|gardens|district|borough|quarter|subdivision|ward|"
+    r"market|bazaar|bazar|mandi|industrial area)\b", re.I)
+
+
+def is_person_or_house(name: str) -> bool:
+    """True for private homes, named individuals and house / flat addresses."""
+    n = str(name or "").strip()
+    if not n:
+        return True
+    if _PERSON_MARK_RE.search(n):
+        return True
+    hw = _HOUSE_WORD_RE.search(n)
+    # "Nambardar House", "Home Mahavir Enclave" -> house. "Batla House Market" is a locality
+    # named after a house: allowed when a locality word follows and the name doesn't open with it.
+    after = n[hw.end():] if hw else ""
+    if hw and not (hw.start() > 0 and (_LOCALITY_NAME_RE.search(after) or _RESIDENTIAL_NAME_RE.search(after))):
+        return True
+    # "Batra's", "Dhingra's House", "Tuli's 439 Kohat Enclave" - but keep "Teacher's Colony"
+    if _POSSESSIVE_RE.search(n) and (not _RESIDENTIAL_NAME_RE.search(n) or re.search(r"\d{2,}", n)):
+        return True
+    m = _ADDRESS_START_RE.match(n)
+    # "B-198/2", "D3/96A", "251, Kohat Enclave", "P01,Anuj Vihar" (not "M2K Victoria Gardens")
+    if m and (len(m.group(2)) >= 2 or m.group(4) or m.group(5)):
+        return True
+    return False
 
 # Exact names that carry no area identity at all
 GENERIC_NAMES = {
@@ -77,6 +128,9 @@ GENERIC_NAMES = {
     "new apartment", "residential flats", "residential apartments", "residential complex",
     "residential complexes", "society flat", "rental flats", "govt flats", "housing society",
     "housing society ltd", "delhi apartments", "new delhi apartments", "quarter", "sda",
+    "update", "rasta", "properties", "delhi manager", "delhi ghar", "stepping up", "market",
+    "local market", "general market", "market center", "residential colony", "society flats",
+    "south delhi flats",
 }
 
 _PLUS_CODE_RE = re.compile(r"^[23456789CFGHJMPQRVWX]{2,8}\+[23456789CFGHJMPQRVWX]{2,3}\b", re.I)
@@ -119,43 +173,64 @@ AREA_WHITELIST = {
 }
 
 
-def _is_area_category(category: str, name: str) -> bool:
-    """Determine whether a place card represents an area rather than an individual business."""
-    cat_lower = str(category or "").strip().lower()
-    name_lower = str(name or "").strip().lower()
+# Google categories for a residential building / society: the name must also say so
+RESIDENTIAL_CATEGORY_WORDS = (
+    "housing society", "housing complex", "housing development", "housing cooperative",
+    "apartment building", "apartment complex", "condominium", "gated community",
+    "residential area", "residential complex", "residential building",
+)
+# Google categories for a locality / area: the name can be anything ("Munirka")
+LOCALITY_CATEGORY_WORDS = (
+    "locality", "sublocality", "sub-locality", "neighbourhood", "neighborhood", "suburb",
+    "quarter", "district", "borough", "ward", "village", "hamlet", "town", "township",
+    "colony", "administrative area", "sector", "block", "industrial area", "industrial estate",
+    "business park", "tech park", "market", "bazaar", "political",
+)
+# Every category that counts as an area (kept for callers that import it)
+AREA_WHITELIST = set(RESIDENTIAL_CATEGORY_WORDS) | set(LOCALITY_CATEGORY_WORDS)
 
-    # Reject generic or non-area names regardless of category
+
+def _is_area_category(category: str, name: str) -> bool:
+    """
+    Decide whether a place card is an area (locality, colony, society, market...) rather than
+    a business, institution, private home or person.
+
+    - A real Google category decides first: locality categories pass; residential
+      categories pass only when the name is a recognisable society/colony name
+      (Google files private homes as "Housing society" too); any other category fails.
+    - With no category, the name must contain a locality or residential word.
+    """
+    cat_lower = str(category or "").strip().lower()
+    name_s = str(name or "").strip()
+    name_lower = name_s.lower()
+
+    # Reject generic, non-area, private-home and address names regardless of category
     if not name_lower or name_lower in GENERIC_NAMES:
         return False
     if NAME_BLOCKLIST_RE.search(name_lower):
         return False
+    if is_person_or_house(name_s):
+        return False
 
-    # If category explicitly matches a blocked commercial POI
+    # Explicitly blocked commercial / civic categories
     if cat_lower in POI_EXACT_BLOCKLIST:
         return False
     for blocked in POI_BLOCKLIST:
         if re.search(rf"\b{re.escape(blocked)}\b", cat_lower):
             return False
+    if re.search(r"\b(agency|consultant|contractor|service|services|company)\b", cat_lower):
+        return False
 
-    # Check if category contains any positive area indicator
-    for allowed in AREA_WHITELIST:
-        if allowed in cat_lower:
+    if cat_lower:
+        if any(w in cat_lower for w in RESIDENTIAL_CATEGORY_WORDS):
+            return bool(_RESIDENTIAL_NAME_RE.search(name_s))
+        if any(w in cat_lower for w in LOCALITY_CATEGORY_WORDS):
             return True
+        # A real category that is neither residential nor a locality: a business / POI
+        return False
 
-    # Check name heuristics if category is vague
-    area_name_keywords = [
-        "sector", "block", "pocket", "phase", "enclave", "colony", "vihar",
-        "nagar", "kunj", "puri", "puram", "bagh", "heights", "towers", "tower",
-        "apartments", "apartment", "appartments", "appartment", "flats", "residency",
-        "cghs", "society",
-        "village", "basti", "extension", "extn", "layout", "hills", "gardens",
-        "district", "borough", "quarter", "subdivision", "ward"
-    ]
-    if any(re.search(rf"\b{kw}\b", name_lower) for kw in area_name_keywords):
-        return True
-
-    # No category and no area-like word in the name: not enough evidence that it is an area
-    return False
+    # No category: the name itself must look like an area
+    return bool(_LOCALITY_NAME_RE.search(name_s) or _RESIDENTIAL_NAME_RE.search(name_s))
 
 
 def _clean_place_name(raw_name: str) -> str:
@@ -164,8 +239,63 @@ def _clean_place_name(raw_name: str) -> str:
     name = re.sub(r"^(?:Sponsored|Ad)\s*·?\s*", "", name, flags=re.I).strip()
     # Lost typographic apostrophes / dashes arrive as U+FFFD
     name = name.replace("\ufffd", "'")
+    # Google icon glyphs (Unicode private-use area)
+    name = _PUA_RE.sub("", name)
+    # Plus codes stuck to a name: "M239+HMW D-Block", "b-block, P6X2+PXH"
+    name = _PLUS_CODE_ANY_RE.sub(" ", name)
+    # Gate markers: "Lahore Apartments Gate", "NAV JAGRITI APARTMENTS (GATE 1)"
+    name = re.sub(r"\s*\((?:main\s+)?gate[^)]*\)", "", name, flags=re.I)
+    name = re.sub(r"\s+(?:main\s+)?gate(?:\s*no\.?)?\s*\d*$", "", name, flags=re.I)
+    # Trailing country / PIN: "... New Delhi India PIN 110045", "... New Delhi 110029"
+    name = re.sub(r"[\s,]*(?:india)?[\s,]*(?:pin(?:\s*code)?)?[\s:,-]*\b\d{6}\s*$", "", name, flags=re.I)
+    name = re.sub(r"[\s,]+india\s*$", "", name, flags=re.I)
     name = re.sub(r"\s+", " ", name).strip(" ,.-")
     return name
+
+
+def strip_city_suffix(name: str, city: str) -> str:
+    """'Ashok nagar delhi' -> 'Ashok nagar'; 'Delhi Housing Society' is left alone."""
+    n = str(name or "").strip()
+    city_disp = display_city_name(city).lower()
+    for cw in sorted({city_disp, "new delhi", "delhi"} - {""}, key=len, reverse=True):
+        m = re.search(rf"[\s,]+{re.escape(cw)}\s*$", n, re.I)
+        # Keep "South Delhi", "North East Delhi", "Outer Delhi": those are district names
+        before = n[: m.start()].strip(" ,").split()[-1].lower() if m and n[: m.start()].strip(" ,") else ""
+        if m and m.start() > 0 and before not in {"south", "north", "east", "west", "central",
+                                                   "outer", "old", "new", "shahdara"}:
+            n = n[: m.start()].strip(" ,.-")
+            break
+    return n
+
+
+_PUA_RE = re.compile("[\ue000-\uf8ff]")
+_PLUS_CODE_ANY_RE = re.compile(r"\b[23456789CFGHJMPQRVWX]{4,6}\+[23456789CFGHJMPQRVWX]{2,3}\b", re.I)
+_BARE_UNIT_RE = re.compile(
+    r"^\s*(?:(block|pocket|pkt|sector|sec|phase)[\s\-]*([a-z]{0,2}-?\d{0,3}[a-z]?)"
+    r"|([a-z]{1,2}-?\d{0,2}[a-z]?|\d{1,3}[a-z]?)[\s\-]*(block|pocket|pkt))\s*$",
+    re.I,
+)
+
+
+def qualify_bare_unit(name: str, parent: str, city_fallback: str) -> str:
+    """
+    "Block B" / "D-Block" / "Pocket 5" / "Sector 9" say nothing without their colony.
+    Returns "Block B, Sarita Vihar" when the parent locality is known, "" when it is not
+    (the row is then unusable), and the name unchanged when it is not a bare unit.
+    """
+    m = _BARE_UNIT_RE.match(str(name or ""))
+    if not m:
+        return name
+    unit = (m.group(1) or m.group(4) or "").lower()
+    ident = ((m.group(2) if m.group(1) else m.group(3)) or "").strip("-")
+    if not ident:
+        return ""
+    unit_disp = {"pkt": "Pocket", "sec": "Sector"}.get(unit, unit.title())
+    ident = ident.upper() if not ident.isdigit() else ident
+    p = str(parent or "").strip()
+    if not p or p.lower() == str(city_fallback or "").strip().lower():
+        return ""
+    return f"{unit_disp} {ident}, {p}"
 
 
 def display_city_name(city: str) -> str:
@@ -191,25 +321,43 @@ def clean_parent_area(address: str, name: str, city: str) -> str:
     name_l = str(name or "").strip().lower()
     city_words = {"delhi", "new delhi", city_disp} if city_disp else {"delhi", "new delhi"}
 
-    for raw_part in str(address).split(","):
-        part = raw_part.strip()
+    address = _PUA_RE.sub("", str(address))
+    # Plus codes, even when glued to the next word ("M62J+5FVPopular place ...")
+    address = re.sub(r"[23456789CFGHJMPQRVWX]{4,6}\+[23456789CFGHJMPQRVWX]{2,3}", " ", address)
+    pending_units: list[str] = []   # bare "Sector C" etc. waiting for the locality that follows
+    for raw_part in address.split(","):
+        part = strip_hours_text(raw_part.strip())
         if not part:
             continue
-        # Split words glued together by textContent: "Mayur ViharDelhi" -> "Mayur Vihar Delhi"
+        # Split words glued together by textContent: "Mayur ViharDelhi" -> "Mayur Vihar Delhi",
+        # "APARTMENT-2Jain Mandir Marg" -> "APARTMENT-2 Jain Mandir Marg", "VIHARBlock" -> "VIHAR Block"
         part = re.sub(r"([a-z])([A-Z])", r"\1 \2", part)
-        if part.lower() in city_words:
+        part = re.sub(r"(\d)([A-Z][a-z])", r"\1 \2", part)
+        part = re.sub(r"([A-Z]{2,})([A-Z][a-z])", r"\1 \2", part)
+        # Phone numbers glued on: "REHAYASHI APARTMENT089290 59302", "Marg011 4345 1210"
+        part = re.sub(r"(?:\+?91[\s-]?)?0?\d{2,5}[\s-]?\d{3,5}[\s-]?\d{3,5}\s*$", "", part).strip(" -")
+        part = re.sub(r"^(?:near|nr\.?|opp\.?|opposite|behind)\s+", "", part, flags=re.I).strip()
+        part = re.sub(r"\s+New$", "", part)   # "South Extension I New" (+ "Delhi" in the next part)
+        if not part or part.lower() in city_words:
+            continue
+        # Google category / description text and streets are not parent localities
+        if part.lower() in GOOGLE_CATEGORY_PARENTS or _STREET_RE.search(part) or _PARENT_JUNK_RE.search(part):
             continue
         # Drop a trailing city name: "Mayur Vihar Delhi" -> "Mayur Vihar" (longest first,
-        # so "Naraina New Delhi" loses "New Delhi", not just "Delhi")
+        # so "Naraina New Delhi" loses "New Delhi", not just "Delhi"); "Delhi 96" -> skipped
         for cw in sorted(city_words, key=len, reverse=True):
             if cw and part.lower().endswith(" " + cw):
                 part = part[: -len(cw) - 1].strip()
                 break
+        if re.sub(r"[\s\d-]+$", "", part).lower() in city_words:
+            continue
         pl = part.lower()
         if _PLUS_CODE_RE.match(part) or _PINCODE_RE.match(part):
             continue
         # Landmarks / buildings are not parent localities; need a real word (3+ letters)
         if NAME_BLOCKLIST_RE.search(pl) or re.search(r"\b(metro|station|building|gate no)\b", pl):
+            continue
+        if is_person_or_house(part):
             continue
         if not re.search(r"[A-Za-z]{3,}", part):
             continue
@@ -220,12 +368,147 @@ def clean_parent_area(address: str, name: str, city: str) -> str:
             continue
         if sum(ch.isdigit() for ch in part) >= max(2, len(part) // 2):
             continue
-        if len(part) < 3 or pl in city_words or pl == name_l:
+        if len(part) < 3 or pl in city_words or pl == name_l or pl in _DIRECTION_WORDS:
             continue
-        if pl in name_l or name_l in pl:
+        if len(name_l) >= 4 and (pl in name_l or name_l in pl):
             continue
-        return part
+        # A bare sub-unit ("Sector C", "Block D") is only useful together with its locality
+        if _BARE_UNIT_RE.match(part):
+            unit = qualify_bare_unit(part, "x", "").split(",")[0]
+            own_unit = (qualify_bare_unit(name, "x", "") or "").split(",")[0].lower()
+            if unit and unit.lower() != own_unit and unit.lower() not in [u.lower() for u in pending_units]:
+                pending_units.append(unit)
+            continue
+        part = normalize_locality_spelling(part)
+        return ", ".join(pending_units + [part])
     return ""
+
+
+# Parent text that is a building, a Google description or a business, not a locality
+_PARENT_JUNK_RE = re.compile(
+    r"\b(apartments?|appartments?|aptt?|society|societies|flats|residence|gym|pillar|bhawan|"
+    r"market|builder|development|clothing|hub|popular|place for|known for|long-standing|"
+    r"in front of|co-?\s?operative|cghs|sweets|rd\s*near|near|wares)\b",
+    re.I,
+)
+_DIRECTION_WORDS = {"main", "north", "south", "east", "west", "central", "dda", "old", "new"}
+
+
+_HOURS_TAIL_RE = re.compile(
+    r"\s*(?:open(?:s)?(?:\s+(?:now|soon|24 hours|\d.*))?|closed(?:\s+now)?|closes(?:\s+(?:soon|\d.*))?|"
+    r"temporarily closed|permanently closed)\s*$",
+    re.I,
+)
+
+
+def strip_hours_text(text: str) -> str:
+    """'H3J3+H99Open' -> 'H3J3+H99', '60 Feet Rd Closed' -> '60 Feet Rd'."""
+    t = _PUA_RE.sub("", str(text or "")).strip()
+    # Glued: "...H99Open now" / "...Opens soon"
+    t = re.sub(r"(?<=[A-Za-z0-9])(?=(?:Open|Opens|Closed|Closes)\b)", " ", t)
+    return _HOURS_TAIL_RE.sub("", t).strip(" ·,")
+
+
+GOOGLE_CATEGORY_PARENTS = {
+    "housing society", "apartment complex", "apartment building", "housing complex",
+    "gated community", "condominium complex", "residential area", "transport hub",
+    "neighborhood", "neighbourhood", "locality", "sublocality", "market", "bazaar",
+    "industrial area", "business park", "popular place for books & stationary",
+}
+_STREET_RE = re.compile(
+    r"\b(marg|road|rd|street|st|gali|lane|ln|path|highway|hwy|flyover|expressway|avenue|ave)\b\.?",
+    re.I,
+)
+
+# Common spelling variants of the same locality -> one form
+_LOCALITY_ALIASES = {
+    "rama krishna puram": "R.K. Puram", "ramakrishna puram": "R.K. Puram",
+    "rk puram": "R.K. Puram", "r k puram": "R.K. Puram", "r.k puram": "R.K. Puram",
+    "r. k. puram": "R.K. Puram", "r.k. puram": "R.K. Puram",
+    "ip ext": "I.P. Extension", "i.p. ext": "I.P. Extension", "ip extension": "I.P. Extension",
+    "gk 1": "Greater Kailash I", "gk-1": "Greater Kailash I", "gk1": "Greater Kailash I",
+    "gk 2": "Greater Kailash II", "gk-2": "Greater Kailash II", "gk2": "Greater Kailash II",
+}
+
+
+def normalize_locality_spelling(text: str) -> str:
+    key = re.sub(r"\s+", " ", str(text or "").strip().lower())
+    return _LOCALITY_ALIASES.get(key, str(text or "").strip())
+
+
+# Area-specific card harvester (the shared amenity harvester is left untouched).
+# It reads only *leaf* W4Efsd lines and their direct spans, so nested lines are not glued
+# into "H3J3+H99Open" and the category stays separate from the address.
+_AREA_HARVEST_JS = r"""
+const out = [];
+const seen = new Set();
+const anchors = Array.from(document.querySelectorAll("a.hfpxzc, div.Nv2PK a[href*='/maps/place/']"));
+anchors.forEach(function (a) {
+  const href = a.getAttribute("href") || "";
+  if (!href || href === "#" || seen.has(href)) { return; }
+  seen.add(href);
+  const card = a.closest("div.Nv2PK") || a.closest("div[role='article']") || a.parentElement;
+  let name = (a.getAttribute("aria-label") || "").trim();
+  const lines = [];
+  if (card) {
+    const txt = card.textContent.trim();
+    if (card.querySelector(".k3fvEc, [aria-label*='Sponsored']") || txt.startsWith("Sponsored") || txt.startsWith("Ad ·")) { return; }
+    if (!name) {
+      const t = card.querySelector("div.qBF1Pd, div.fontHeadlineSmall, [role='heading']");
+      if (t) { name = t.textContent.trim(); }
+    }
+    card.querySelectorAll("div.W4Efsd").forEach(function (el) {
+      if (el.querySelector("div.W4Efsd")) { return; }          // not a leaf line
+      const segs = [];
+      const spans = el.querySelectorAll(":scope > span");
+      if (spans.length) {
+        spans.forEach(function (sp) {
+          sp.textContent.split("·").forEach(function (s) {
+            s = s.replace(/\s+/g, " ").trim();
+            if (s) { segs.push(s); }
+          });
+        });
+      } else {
+        el.textContent.split("·").forEach(function (s) {
+          s = s.replace(/\s+/g, " ").trim();
+          if (s) { segs.push(s); }
+        });
+      }
+      if (segs.length) { lines.push(segs); }
+    });
+  }
+  if (name && href) { out.push({ name: name, href: href, lines: lines }); }
+});
+return out;
+"""
+
+
+def parse_card_lines(lines) -> tuple[str, str]:
+    """
+    Returns (category, address) from a card's text lines. On Maps result cards the
+    category is the first plain-text segment (after the rating) and the address follows it;
+    ratings, opening hours, distances and prices are skipped.
+    """
+    category, address = "", ""
+    for segs in lines or []:
+        for raw in segs or []:
+            s = strip_hours_text(raw)
+            if not s:
+                continue
+            if re.fullmatch(r"\d+[.,]\d+\s*(\([\d,.]+\))?", s) or re.fullmatch(r"\([\d,.kK]+\)", s):
+                continue                                   # rating / review count
+            if re.match(r"^\d+(\.\d+)?\s*(km|m|mi)\b", s, re.I) or re.match(r"^(₹|\$|Rs\.?)", s):
+                continue                                   # distance / price
+            if re.match(r"^(open|closed|opens|closes)\b", s, re.I):
+                continue
+            if not category and not address and not re.search(r"\d", s) and "," not in s and len(s) <= 40:
+                category = s
+                continue
+            if not address:
+                address = s
+        if category and address:
+            break
+    return category, address
 
 
 def _infer_area_type(category: str, name: str) -> str:
@@ -552,8 +835,11 @@ class GoogleMapsWebExplorer:
             if any(t in target_types for t in ["society", "all"]):
                 queries.append(f"residential societies in {city}")
                 queries.append(f"apartments in {city}")
-                for sl in sub_localities[:6]:
-                    queries.append(f"societies in {sl}, {city}")
+                queries.append(f"cghs societies in {city}")
+                for z in ["North", "South", "East", "West"]:
+                    queries.append(f"housing societies in {z} {city}")
+                # No "societies in <colony>": inside a colony Google returns individual
+                # houses and shops, which skewed results toward a few colonies.
 
             if any(t in target_types for t in ["commercial_market", "all"]):
                 queries.append(f"commercial markets in {city}")
@@ -594,9 +880,10 @@ class GoogleMapsWebExplorer:
                 queries.append(f"blocks in {city}")
                 queries.append(f"pockets in {city}")
 
-            # Also add direct queries for discovered dynamic sub-localities
-            for sl in sub_localities[:6]:
-                queries.append(f"areas in {sl}, {city}")
+            # Inside discovered sub-localities, only look for real sub-areas (blocks / pockets)
+            if any(t in target_types for t in ["block", "phase", "all"]):
+                for sl in sub_localities[:6]:
+                    queries.append(f"blocks in {sl}, {city}")
 
             if not queries:
                 queries.append(f"areas in {city}")
@@ -664,7 +951,7 @@ class GoogleMapsWebExplorer:
                     try:
                         title_el = driver.find_elements(By.CSS_SELECTOR, "h1.DUwDvf, h1.fontHeadlineLarge")
                         if title_el:
-                            direct_name = _clean_place_name(title_el[0].text)
+                            direct_name = strip_city_suffix(_clean_place_name(title_el[0].text), city)
                             direct_cat = ""
                             try:
                                 cat_el = driver.find_elements(By.CSS_SELECTOR, "button.DkEaL, span.DkEaL")
@@ -674,6 +961,9 @@ class GoogleMapsWebExplorer:
                                 pass
                             # Only a real place pin, never the map viewport centre
                             lat, lng, _ = _extract_coords(driver.current_url, allow_viewport_fallback=False)
+                            # A bare "Sector 5" / "Block B" page has no colony context here
+                            if direct_name and qualify_bare_unit(direct_name, "", parent_fallback) == "":
+                                direct_name = ""
                             if (direct_name and lat is not None and lng is not None
                                     and _is_area_category(direct_cat, direct_name)
                                     and not mentions_other_city(direct_name, city)):
@@ -704,13 +994,13 @@ class GoogleMapsWebExplorer:
 
                     # Harvest visible cards
                     try:
-                        raw_cards = driver.execute_script(_HARVEST_JS) or []
+                        raw_cards = driver.execute_script(_AREA_HARVEST_JS) or []
                     except Exception:
                         raw_cards = []
 
                     for card in raw_cards:
-                        name = _clean_place_name(card.get("name"))
-                        category = card.get("category", "")
+                        name = strip_city_suffix(_clean_place_name(card.get("name")), city)
+                        category, address = parse_card_lines(card.get("lines"))
                         href = card.get("href", "")
 
                         if not name or len(name) < 2:
@@ -728,13 +1018,18 @@ class GoogleMapsWebExplorer:
                         if lat is None or lng is None:
                             continue
 
+                        parent = clean_parent_area(address, name, city) or parent_fallback
+                        area_type = _infer_area_type(category, name)
+                        # "Block B" -> "Block B, Sarita Vihar"; dropped when the colony is unknown
+                        qualified = qualify_bare_unit(name, parent, parent_fallback)
+                        if not qualified:
+                            continue
+                        name = qualified
+
                         key = (name.lower(), round(lat, 4), round(lng, 4))
                         if key in seen_keys:
                             continue
-
                         seen_keys.add(key)
-                        area_type = _infer_area_type(category, name)
-                        parent = clean_parent_area(card.get("address", ""), name, city) or parent_fallback
 
                         all_results.append({
                             "name": name,
