@@ -60,6 +60,8 @@ boundaries/*
 # Verified admin boundaries (with manifest: source, date, ODbL licence) are versioned so the
 # installer can bundle them; everything else under boundaries/ stays ignored.
 !boundaries/admin/
+# Cached OSM state outlines (verified relation outlines) are versioned too, so builds bundle them
+!boundaries/states/
 # Separate geocoding cache (geo_cache.db) - never committed
 cache/
 *.xlsx
