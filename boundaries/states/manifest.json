@@ -1,0 +1,54 @@
+{
+  "description": "Cached OpenStreetMap state outlines used for state-boundary checks.",
+  "source": "OpenStreetMap relation outlines, fetched through Nominatim lookup (utils.area_explorer.load_state_boundary) and cached locally",
+  "licence": {
+    "name": "Open Database License (ODbL) 1.0",
+    "url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "attribution": "© OpenStreetMap contributors",
+    "copyright_url": "https://www.openstreetmap.org/copyright"
+  },
+  "download_date_note": "These files were cached without a recorded download date. 'file_modified_at_local' is the local file timestamp, not a download date.",
+  "generated_at_utc": "2026-12-22T09:41:49+00:00",
+  "generator": "tools/build_state_manifest.py",
+  "files": {
+    "DL.json": {
+      "state_code": "DL",
+      "state_name": "Delhi",
+      "osm_relation": 1942586,
+      "osm_relation_matches_registry": true,
+      "source_field": "OSM_relation_1942586",
+      "verified": true,
+      "geometry_type": "Polygon",
+      "points": 880,
+      "bytes": 22872,
+      "sha256": "fa7b638f036e85417d7dc5be30452b1744fb5068737aacbf957eab59be3bfb76",
+      "file_modified_at_local": "2026-10-05T14:11:58"
+    },
+    "TN.json": {
+      "state_code": "TN",
+      "state_name": "Tamil Nadu",
+      "osm_relation": 96905,
+      "osm_relation_matches_registry": true,
+      "source_field": "OSM_relation_96905",
+      "verified": true,
+      "geometry_type": "MultiPolygon",
+      "points": 24813,
+      "bytes": 629256,
+      "sha256": "3c6982a2150580b2f2380553d876fde05836a1d61339a025d093779be2198149",
+      "file_modified_at_local": "2026-10-05T16:32:44"
+    },
+    "UP.json": {
+      "state_code": "UP",
+      "state_name": "Uttar Pradesh",
+      "osm_relation": 1942587,
+      "osm_relation_matches_registry": true,
+      "source_field": "OSM_relation_1942587",
+      "verified": true,
+      "geometry_type": "MultiPolygon",
+      "points": 61683,
+      "bytes": 1589878,
+      "sha256": "3e335eb09fd7678c57e0f1ca030d48d1c76b01447afae76be444db5025283c4a",
+      "file_modified_at_local": "2026-10-05T16:38:07"
+    }
+  }
+}
