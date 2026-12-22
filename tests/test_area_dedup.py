@@ -155,12 +155,13 @@ tmp = tempfile.mkdtemp()
 xlsx = os.path.join(tmp, "areas.xlsx")
 save_area_to_excel(final, xlsx)
 xl = pd.ExcelFile(xlsx)
-check("X1: data is the first sheet, audit is the second", xl.sheet_names == ["Sheet1", "Merge Audit"], str(xl.sheet_names))
+check("X1: data is the first sheet, audit is the second", xl.sheet_names[:2] == ["Sheet1", "Merge Audit"], str(xl.sheet_names))
 df = xl.parse(0)
 cols = list(df.columns)
-check("X2: new columns appended at the end; 'Area Name' comes before them",
-      cols[-2:] == ["Also Known As", "Possible Duplicate"] and cols.index("Area Name") < cols.index("Also Known As"),
-      str(cols[-3:]))
+check("X2: new columns appended after the original ones; 'Area Name' comes before them",
+      cols.index("Source") < cols.index("Also Known As") < cols.index("Possible Duplicate")
+      and cols.index("Area Name") < cols.index("Also Known As"),
+      str(cols[-4:]))
 check("X3: Merge Audit sheet has one row per merge", len(xl.parse("Merge Audit")) == len(collect_audit(final)),
       f"{len(xl.parse('Merge Audit'))} rows")
 recs = load_area_records(xlsx)

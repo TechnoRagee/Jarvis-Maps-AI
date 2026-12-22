@@ -1,0 +1,52 @@
+{
+  "state_code": "DL",
+  "state_name": "Delhi",
+  "state_osm_relation": 1942586,
+  "source": "OpenStreetMap, downloaded through the Overpass API",
+  "overpass_query": "[out:json][timeout:180]; rel(1942586); map_to_area->.st; rel(area.st)[\"boundary\"=\"administrative\"][\"admin_level\"~\"^(5|6)$\"]; out geom;",
+  "downloaded_at_utc": "2026-12-22T06:40:30+00:00",
+  "admin_levels": {
+    "5": "district",
+    "6": "sub-district (tehsil)"
+  },
+  "licence": {
+    "name": "Open Database License (ODbL) 1.0",
+    "url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "attribution": "© OpenStreetMap contributors",
+    "copyright_url": "https://www.openstreetmap.org/copyright"
+  },
+  "notes": "Boundaries reflect OpenStreetMap at the download time. Re-run this tool with --force to refresh.",
+  "files": {
+    "districts.geojson": {
+      "features": 13,
+      "sha256": "2764e7bee1ad047e6a056acc00f573a9a990c079f8e9a37f4c872658d45bffd4",
+      "names": [
+        "Outer North Delhi",
+        "Old Delhi",
+        "Central North Delhi",
+        "North West Delhi",
+        "West Delhi",
+        "South West Delhi",
+        "Central Delhi",
+        "New Delhi",
+        "North Delhi",
+        "North East Delhi",
+        "East Delhi",
+        "South East Delhi",
+        "South Delhi"
+      ]
+    }
+  },
+  "not_available": {
+    "subdistricts.geojson": "OpenStreetMap has no admin_level 6 boundaries for Delhi at the download time; this layer is not provided."
+  },
+  "verification": {
+    "district_count": 13,
+    "district_coverage_of_state_pct": 100.0,
+    "district_overlap_pct": -0.0,
+    "subdistrict_count": 0,
+    "subdistricts_not_in_exactly_one_district": [],
+    "excluded_outside_state": []
+  },
+  "generator": "tools/fetch_admin_boundaries.py"
+}

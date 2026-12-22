@@ -302,9 +302,18 @@ def _df_to_records(df: Any) -> List[Dict[str, Any]]:
             url_col = cols[cand]
             break
 
+    # Area Explorer exports leave Parent Area blank when no locality is known. For search
+    # context only, fall back to the row's own District / City / State (never invented).
+    context_cols = [cols[c] for c in ("district", "city", "state") if c in cols and cols[c] != parent_col]
+
     for _, row in df.iterrows():
         name = _clean_str(row.get(name_col)) if name_col else ""
         parent = _clean_str(row.get(parent_col)) if parent_col else ""
+        if not parent:
+            for c in context_cols:
+                parent = _clean_str(row.get(c))
+                if parent:
+                    break
         area_type = _clean_str(row.get(type_col)) if type_col else "Area"
         lat = row.get(lat_col) if lat_col else ""
         lon = row.get(lon_col) if lon_col else ""

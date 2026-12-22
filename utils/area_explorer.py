@@ -265,11 +265,41 @@ def load_state_districts(state_code: str) -> Dict[str, Dict[str, Any]]:
         return {}
     if code in _STATE_DISTRICTS_CACHE:
         return _STATE_DISTRICTS_CACHE[code]
-    dist_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "boundaries", "districts", f"{code}.json")
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # 1. Primary authority (D4): verified OSM admin boundaries from tools/fetch_admin_boundaries.py
+    admin_file = os.path.join(base, "boundaries", "admin", code, "districts.geojson")
+    if os.path.exists(admin_file):
+        try:
+            with open(admin_file, "r", encoding="utf-8") as f:
+                fc = json.load(f)
+            downloaded = ""
+            try:
+                with open(os.path.join(base, "boundaries", "admin", code, "manifest.json"), "r", encoding="utf-8") as mf:
+                    downloaded = json.load(mf).get("downloaded_at_utc", "")[:10]
+            except Exception:
+                pass
+            label = f"OSM district boundary (downloaded {downloaded})" if downloaded else "OSM district boundary"
+            data = {}
+            for feat in fc.get("features", []):
+                props = feat.get("properties", {})
+                name = props.get("name") or props.get("name_local")
+                if name and feat.get("geometry"):
+                    data[name] = {"name": name, "polygon_geom": feat["geometry"],
+                                  "osm_id": props.get("osm_id"), "source_label": label}
+            if data:
+                _STATE_DISTRICTS_CACHE[code] = data
+                return data
+        except Exception:
+            pass
+    # 2. Fallback: the older district file (kept unchanged)
+    dist_file = os.path.join(base, "boundaries", "districts", f"{code}.json")
     if os.path.exists(dist_file):
         try:
             with open(dist_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                for v in data.values():
+                    if isinstance(v, dict):
+                        v.setdefault("source_label", "OSM district boundary (older cached file)")
                 _STATE_DISTRICTS_CACHE[code] = data
                 return data
         except Exception:
@@ -440,6 +470,10 @@ class AreaRecord:
     maps_url: str = ""
     state_membership: str = "UNVERIFIED"     # IN_STATE / CROSS_BOUNDARY / OUTSIDE_STATE / UNVERIFIED (Req 9)
     hierarchy_confidence: str = "LOW"        # HIGH / MEDIUM / LOW (Req 7)
+    # Provenance (Phase 2). Kept in memory and exports only; not written to jarvis_maps.db.
+    parent_source: str = ""                  # where parent_area came from
+    parent_confidence: str = ""              # HIGH / LOW / NOT_FOUND (set by locality_resolver)
+    district_source: str = ""                # where district came from
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -512,6 +546,18 @@ class CoverageReport:
 # ─────────────────────────────────────────────────────────────
 #  SQLITE CHECKPOINT & PERSISTENCE (Req 2)
 # ─────────────────────────────────────────────────────────────
+
+# D2: the tile -> record link table is a schema change to jarvis_maps.db and stays disabled
+# until its schema is approved. Set JARVIS_AREA_TILE_LINKS=1 to enable it.
+AREA_TILE_LINKS_ENABLED = os.getenv("JARVIS_AREA_TILE_LINKS", "0").strip() == "1"
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
 
 def init_area_harvest_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     """Initialize SQLite tables. Schema includes parent_tile_id and PROCESSING/DENSITY_LIMITED. (Req 2)"""
@@ -592,13 +638,15 @@ def init_area_harvest_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         # Which records each checkpoint tile produced. area_explorer_results is keyed by osm_id
         # alone, so its tile_id column is overwritten whenever another region re-discovers the
         # same object; this link table keeps every tile's own list for resume.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS area_tile_records (
-                tile_id TEXT NOT NULL,
-                osm_id TEXT NOT NULL,
-                PRIMARY KEY (tile_id, osm_id)
-            )
-        """)
+        # D2: this is a schema change to jarvis_maps.db, so it is OFF until approved.
+        if AREA_TILE_LINKS_ENABLED:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS area_tile_records (
+                    tile_id TEXT NOT NULL,
+                    osm_id TEXT NOT NULL,
+                    PRIMARY KEY (tile_id, osm_id)
+                )
+            """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_state ON area_explorer_results (state_code);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_district ON area_explorer_results (district);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_city ON area_explorer_results (city);")
@@ -684,10 +732,11 @@ def save_area_records_batch(conn: sqlite3.Connection, records: List[AreaRecord])
                     state_membership, hierarchy_confidence, created_at
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, rows)
-            conn.executemany(
-                "INSERT OR IGNORE INTO area_tile_records (tile_id, osm_id) VALUES (?, ?)",
-                [(row[26], row[0]) for row in rows if row[26]],
-            )
+            if AREA_TILE_LINKS_ENABLED and _has_table(conn, "area_tile_records"):
+                conn.executemany(
+                    "INSERT OR IGNORE INTO area_tile_records (tile_id, osm_id) VALUES (?, ?)",
+                    [(row[26], row[0]) for row in rows if row[26]],
+                )
     except Exception as e:
         _safe_print(f"Warning: Failed to insert area records batch: {e}")
 
@@ -702,11 +751,14 @@ def load_saved_area_records_for_tiles(
         return []
     records: List[AreaRecord] = []
     tile_list = list(tile_ids)
+    use_links = AREA_TILE_LINKS_ENABLED and _has_table(conn, "area_tile_records")
     try:
         # Query in chunks to stay well below SQLite's parameter limit
-        for idx in range(0, len(tile_list), 200):  # each chunk is bound twice below
+        for idx in range(0, len(tile_list), 200):  # each chunk may be bound twice below
             chunk = tile_list[idx:idx + 200]
             placeholders = ",".join("?" for _ in chunk)
+            where = (f"osm_id IN (SELECT osm_id FROM area_tile_records WHERE tile_id IN ({placeholders})) "
+                     f"OR tile_id IN ({placeholders})") if use_links else f"tile_id IN ({placeholders})"
             rows = conn.execute(
                 f"""
                 SELECT osm_id, name, name_en, name_native, vernacular_json,
@@ -716,10 +768,9 @@ def load_saved_area_records_for_tiles(
                        polygon_match_confidence, geometry_type, polygon_points, geojson,
                        tile_id, source, maps_url, state_membership, hierarchy_confidence
                 FROM area_explorer_results
-                WHERE osm_id IN (SELECT osm_id FROM area_tile_records WHERE tile_id IN ({placeholders}))
-                   OR tile_id IN ({placeholders})
+                WHERE {where}
                 """,
-                chunk + chunk,
+                (chunk + chunk) if use_links else chunk,
             ).fetchall()
             for r in rows:
                 settle_key = r[5] or "named_area"
@@ -1001,6 +1052,7 @@ def resolve_administrative_hierarchy(tags: Dict[str, Any], state_hint: str = "",
     state = state_name if state_name else raw_state
 
     district = tags.get("addr:district") or tags.get("is_in:district") or tags.get("is_in:county") or ""
+    district_from_tags = bool(district)
     subdistrict = tags.get("addr:subdistrict") or tags.get("is_in:subdistrict") or tags.get("addr:mandal") or ""
     tehsil = (tags.get("addr:tehsil") or tags.get("is_in:tehsil") or
               tags.get("addr:taluk") or tags.get("is_in:taluka") or
@@ -1033,6 +1085,7 @@ def resolve_administrative_hierarchy(tags: Dict[str, Any], state_hint: str = "",
         "district": district, "subdistrict": subdistrict,
         "tehsil": tehsil, "city": city, "parent_area": parent_area,
         "hierarchy_confidence": confidence,
+        "district_from_tags": district_from_tags,
     }
 
 
@@ -1042,12 +1095,40 @@ def resolve_administrative_hierarchy(tags: Dict[str, Any], state_hint: str = "",
 
 _REVERSE_CACHE: Dict[Tuple[float, float], Dict[str, str]] = {}
 
-def _nominatim_reverse_single(lat: float, lon: float) -> Dict[str, str]:
-    """Single Nominatim reverse-geocode call with cache."""
+def _parse_nominatim_address(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Picks the fields we use out of a raw Nominatim reverse response (no guessing)."""
+    addr = (payload or {}).get("address", {}) or {}
+    return {
+        "suburb": (addr.get("suburb") or addr.get("neighbourhood") or
+                   addr.get("quarter") or addr.get("village") or ""),
+        "city": addr.get("city") or addr.get("town") or addr.get("municipality") or "",
+        "district": addr.get("state_district") or addr.get("district") or addr.get("county") or "",
+        "subdistrict": addr.get("city_district") or addr.get("subdistrict") or addr.get("subcounty") or "",
+        "tehsil": (addr.get("tehsil") or addr.get("taluk") or
+                   addr.get("city_district") or addr.get("subdistrict") or ""),
+        "state": addr.get("state") or "",
+        "postcode": addr.get("postcode") or "",
+    }
+
+
+def _reverse_lookup(lat: float, lon: float) -> Tuple[Dict[str, str], bool]:
+    """
+    Reverse-geocodes a point. Order: in-memory cache -> geo_cache.db (separate file) ->
+    Nominatim. Returns (fields, used_network). Only successful responses are cached, so a
+    failed request is retried next time instead of being remembered as "no address".
+    """
     key = (round(lat, 3), round(lon, 3))
     if key in _REVERSE_CACHE:
-        return _REVERSE_CACHE[key]
-    result: Dict[str, str] = {}
+        return _REVERSE_CACHE[key], False
+    try:
+        from utils import geo_cache
+        cached = geo_cache.get_reverse(lat, lon, provider="nominatim", zoom=14)
+    except Exception:
+        geo_cache, cached = None, None
+    if cached is not None:
+        result = _parse_nominatim_address(cached)
+        _REVERSE_CACHE[key] = result
+        return result, False
     try:
         resp = requests.get(
             NOMINATIM_REVERSE_URL,
@@ -1055,23 +1136,20 @@ def _nominatim_reverse_single(lat: float, lon: float) -> Dict[str, str]:
             headers=HEADERS, timeout=10
         )
         if resp.status_code == 200:
-            addr = resp.json().get("address", {})
-            result["suburb"] = (addr.get("suburb") or addr.get("neighbourhood") or
-                                 addr.get("quarter") or addr.get("village") or "")
-            result["city"] = (addr.get("city") or addr.get("town") or
-                               addr.get("municipality") or "")
-            result["district"] = (addr.get("state_district") or addr.get("district") or
-                                   addr.get("county") or "")
-            result["subdistrict"] = (addr.get("city_district") or addr.get("subdistrict") or
-                                      addr.get("subcounty") or "")
-            result["tehsil"] = (addr.get("tehsil") or addr.get("taluk") or
-                                addr.get("city_district") or addr.get("subdistrict") or "")
-            result["state"] = addr.get("state") or ""
-            result["postcode"] = addr.get("postcode") or ""
+            payload = resp.json()
+            if geo_cache is not None:
+                geo_cache.put_reverse(lat, lon, payload, provider="nominatim", zoom=14)
+            result = _parse_nominatim_address(payload)
+            _REVERSE_CACHE[key] = result
+            return result, True
     except Exception:
         pass
-    _REVERSE_CACHE[key] = result
-    return result
+    return {}, True
+
+
+def _nominatim_reverse_single(lat: float, lon: float) -> Dict[str, str]:
+    """Single reverse-geocode lookup (memory cache, then geo_cache.db, then Nominatim)."""
+    return _reverse_lookup(lat, lon)[0]
 
 
 def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = None,
@@ -1088,6 +1166,7 @@ def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = Non
                 poly = dinfo.get("polygon_geom")
                 if poly and is_point_inside_boundary(rec.latitude, rec.longitude, poly):
                     rec.district = dname
+                    rec.district_source = dinfo.get("source_label", "OSM district boundary")
                     if rec.hierarchy_confidence == "LOW":
                         rec.hierarchy_confidence = "HIGH"
                     break
@@ -1098,6 +1177,7 @@ def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = Non
             n_clean = rec.name.strip().lower()
             if p_clean == n_clean or p_clean in n_clean or n_clean in p_clean:
                 rec.parent_area = ""
+                rec.parent_source = ""
 
     # 2. Second pass: Nominatim enrichment for records needing parent_area or tehsil
     needs = [r for r in records if (not r.parent_area or not r.tehsil or not r.district) and r.latitude and r.longitude]
@@ -1117,14 +1197,16 @@ def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = Non
         log(f"[HIERARCHY] Reverse-geocoding {len(to_call)} unique locations for hierarchy & parent area...", "info")
 
     for idx, r in enumerate(to_call):
-        addr = _nominatim_reverse_single(r.latitude, r.longitude)
-        time.sleep(1.05)
+        addr, used_network = _reverse_lookup(r.latitude, r.longitude)
+        if used_network:
+            time.sleep(1.05)   # Nominatim usage policy: max 1 request per second
         ck = (round(r.latitude, 3), round(r.longitude, 3))
         for rec in records:
             if (round(rec.latitude, 3), round(rec.longitude, 3)) == ck:
                 # District
                 if not rec.district and addr.get("district"):
                     rec.district = addr["district"]
+                    rec.district_source = "Nominatim reverse geocode"
                     if rec.hierarchy_confidence in ("LOW", "MEDIUM"):
                         rec.hierarchy_confidence = "HIGH"
                 # Tehsil & Subdistrict (Req 3)
@@ -1149,6 +1231,7 @@ def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = Non
                         cand_clean not in name_clean and
                         name_clean not in cand_clean):
                         rec.parent_area = cand_parent
+                        rec.parent_source = "Nominatim reverse geocode (suburb)"
                         if rec.hierarchy_confidence == "LOW":
                             rec.hierarchy_confidence = "MEDIUM"
 
@@ -1752,6 +1835,8 @@ def harvest_region_exhaustive(
                 name=name, name_en=name_en, name_native=name_native, vernacular_names=vernacular,
                 settlement_type=settle_key, display_type=settle_disp,
                 parent_area=admin["parent_area"], country=admin["country"],
+                parent_source="OSM address tags (addr:suburb / is_in)" if admin["parent_area"] else "",
+                district_source="OSM address tags" if admin.get("district_from_tags") else ("OSM district boundary" if admin["district"] else ""),
                 state=final_state, state_code=admin["state_code"] or state_code,
                 district=admin["district"], subdistrict=admin["subdistrict"],
                 tehsil=admin["tehsil"], city=admin["city"],
@@ -1999,6 +2084,10 @@ def _normalize_gmaps_result(item: Dict[str, Any], fallback_city: str, state_code
     )
     norm_sc, norm_sn = normalize_state_code(state_code)
     city_disp = _display_city(fallback_city) or fallback_city
+    # D1: the city name is a placeholder, not a parent locality; unknown stays blank
+    parent = str(item.get("parent_area") or "").strip()
+    if parent.lower() in {city_disp.lower(), str(fallback_city or "").strip().lower()}:
+        parent = ""
     return {
         "osm_id": None,
         "osm_type": "google_maps",
@@ -2009,7 +2098,10 @@ def _normalize_gmaps_result(item: Dict[str, Any], fallback_city: str, state_code
         "settlement_type": disp_type.lower().replace(" ", "_"),
         "display_type": disp_type,
         "type": disp_type,
-        "parent_area": item.get("parent_area") or city_disp,
+        "parent_area": parent,
+        "parent_source": "Google Maps card address" if parent else "",
+        "parent_confidence": "",
+        "district_source": "",
         "country": "India",
         "state": norm_sn or state_code,
         "state_code": norm_sc or state_code,
@@ -2069,10 +2161,12 @@ def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
                 poly = dinfo.get("polygon_geom")
                 if poly and is_point_inside_boundary(r["latitude"], r["longitude"], poly):
                     r["district"] = dname
+                    r["district_source"] = dinfo.get("source_label", "OSM district boundary")
                     break
 
-    # Nominatim reverse lookups (1 req/sec policy) for rows still missing district / PIN
-    needs = [r for r in records if (not r.get("district") or not r.get("postal_code")) and r.get("latitude")]
+    # Reverse lookups (cache first; Nominatim at 1 req/sec) for rows missing district / PIN / parent
+    needs = [r for r in records
+             if (not r.get("district") or not r.get("postal_code") or not r.get("parent_area")) and r.get("latitude")]
     groups: Dict[Tuple[float, float], List[Dict[str, Any]]] = {}
     for r in needs:
         groups.setdefault((round(r["latitude"], 3), round(r["longitude"], 3)), []).append(r)
@@ -2083,22 +2177,26 @@ def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
         if stop_check and stop_check():
             break
         first = groups[k][0]
-        addr = _nominatim_reverse_single(first["latitude"], first["longitude"])
-        time.sleep(1.05)
+        addr, used_network = _reverse_lookup(first["latitude"], first["longitude"])
+        if used_network:
+            time.sleep(1.05)   # Nominatim usage policy: max 1 request per second
         for r in groups[k]:
             if not r.get("district") and addr.get("district"):
                 r["district"] = addr["district"]
+                r["district_source"] = "Nominatim reverse geocode"
             if not r.get("tehsil") and addr.get("tehsil"):
                 r["tehsil"] = addr["tehsil"]
             if not r.get("subdistrict") and addr.get("subdistrict"):
                 r["subdistrict"] = addr["subdistrict"]
             if not r.get("postal_code") and addr.get("postcode"):
                 r["postal_code"] = addr["postcode"]
-            # Replace the city-name placeholder parent with the real suburb when we have one
+            # Fill a blank parent with the reverse-geocoded suburb (OSM containment may
+            # still replace it later in locality_resolver)
             sub = (addr.get("suburb") or "").strip()
             nm = str(r.get("name", "")).strip().lower()
-            if sub and r.get("parent_area") == r.get("city") and sub.lower() not in nm and nm not in sub.lower():
+            if sub and not r.get("parent_area") and sub.lower() not in nm and nm not in sub.lower():
                 r["parent_area"] = sub
+                r["parent_source"] = "Nominatim reverse geocode (suburb)"
         if (idx + 1) % 25 == 0:
             log(f"[HIERARCHY] {idx + 1}/{len(keys)} looked up...", "info")
 
@@ -2180,10 +2278,12 @@ def _merge_area_dicts(primary: List[Dict[str, Any]], secondary: List[Dict[str, A
 
 
 def _finalize_area_results(results: List[Dict[str, Any]], city: str,
-                           log: Callable[[str, str], None]) -> List[Dict[str, Any]]:
+                           log: Callable[[str, str], None],
+                           state_code: str = "") -> List[Dict[str, Any]]:
     """
-    Final pass for every search mode: evidence-based merging (audited) and
-    "Possible Duplicate" flags for near misses. Never merges on names alone.
+    Final pass for every search mode: evidence-based merging (audited), "Possible Duplicate"
+    flags for near misses, then offline District / Parent Area resolution with provenance.
+    Never merges on names alone and never invents locations.
     """
     if not results:
         return results
@@ -2196,6 +2296,12 @@ def _finalize_area_results(results: List[Dict[str, Any]], city: str,
     flagged = sum(1 for r in kept if r.get("possible_duplicate"))
     if audit or flagged:
         log(f"[DEDUP] Merged {len(audit)} proven duplicate(s); flagged {flagged} possible duplicate(s) for review.", "info")
+    # Offline District (verified boundaries) and Parent Area (OSM polygon containment first)
+    try:
+        from utils.locality_resolver import resolve_localities
+        resolve_localities(kept, city, state_code_hint=state_code, log=log)
+    except Exception as exc:  # never lose results because of the resolver
+        log(f"⚠️ Locality resolution skipped: {exc}", "warn")
     return kept
 
 
@@ -2228,7 +2334,7 @@ def fetch_areas(
         strict_boundary=strict_boundary, location_type=location_type,
         stop_check=stop_check, resume=resume,
     )
-    return _finalize_area_results(results, city, log)
+    return _finalize_area_results(results, city, log, state_code=state_code)
 
 
 def _fetch_areas_core(
@@ -2445,6 +2551,8 @@ def _fetch_areas_core(
             name=name, name_en=name_en, name_native=name_native, vernacular_names=vernacular,
             settlement_type=settle_key, display_type=settle_disp,
             parent_area=admin["parent_area"], country=admin["country"],
+            parent_source="OSM address tags (addr:suburb / is_in)" if admin["parent_area"] else "",
+            district_source="OSM address tags" if admin.get("district_from_tags") else ("OSM district boundary" if admin["district"] else ""),
             state=admin["state"] or state_code, state_code=admin["state_code"],
             district=admin["district"], subdistrict=admin["subdistrict"],
             tehsil=admin["tehsil"], city=admin["city"] or city,
@@ -2614,6 +2722,8 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
         # Area Explorer file loader) keep finding "Area Name" / "Parent Area" as before.
         "Also Known As": a.get("also_known_as", ""),
         "Possible Duplicate": a.get("possible_duplicate", ""),
+        "Parent Source": a.get("parent_source", ""),
+        "Parent Confidence": a.get("parent_confidence", ""),
     } for a in areas]
     from utils.export_security import sanitize_dataframe_for_export
     from utils.area_dedup import collect_audit
@@ -2623,10 +2733,54 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
                   "Rule", "Name Key", "Merged At"]
     audit_df = pd.DataFrame(collect_audit(areas), columns=audit_cols)
 
-    # The data stays on the first sheet (same name as before); the audit trail is the second.
+    # The data stays on the first sheet (same name as before); the audit trail is the second;
+    # sources and licences (OpenStreetMap attribution, boundary manifest) are the third.
     with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
         sanitize_dataframe_for_export(pd.DataFrame(rows)).to_excel(writer, sheet_name="Sheet1", index=False)
         sanitize_dataframe_for_export(audit_df).to_excel(writer, sheet_name="Merge Audit", index=False)
+        sanitize_dataframe_for_export(pd.DataFrame(_export_attribution_rows(areas), columns=["Item", "Details"])) \
+            .to_excel(writer, sheet_name="Sources & Licence", index=False)
+
+
+OSM_ATTRIBUTION = ("© OpenStreetMap contributors. OpenStreetMap data is available under the "
+                   "Open Database License (ODbL) 1.0: https://www.openstreetmap.org/copyright")
+
+
+def _export_attribution_rows(areas: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Attribution and provenance notes for the export's "Sources & Licence" sheet."""
+    sources: Dict[str, int] = {}
+    for a in areas:
+        s = str(a.get("source") or "Unknown")
+        sources[s] = sources.get(s, 0) + 1
+    rows = [{"Item": "OpenStreetMap", "Details": OSM_ATTRIBUTION}]
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    codes = sorted({str(a.get("state_code") or "").upper() for a in areas if a.get("state_code")})
+    for code in codes:
+        mpath = os.path.join(base, "boundaries", "admin", code, "manifest.json")
+        if not os.path.exists(mpath):
+            continue
+        try:
+            with open(mpath, "r", encoding="utf-8") as f:
+                m = json.load(f)
+            lic = m.get("licence", {})
+            rows.append({"Item": f"District boundaries ({code})",
+                         "Details": f"{m.get('source', '')}; downloaded {m.get('downloaded_at_utc', '')}; "
+                                    f"{lic.get('attribution', '')}, {lic.get('name', '')} ({lic.get('url', '')})"})
+            for fname, note in (m.get("not_available") or {}).items():
+                rows.append({"Item": f"Not available ({code})", "Details": note})
+        except Exception:
+            continue
+    if any("google" in s.lower() for s in sources):
+        rows.append({"Item": "Google Maps",
+                     "Details": "Rows with Source = Google Maps were collected from Google Maps and are "
+                                "subject to Google's terms of service."})
+    rows.append({"Item": "Parent Confidence",
+                 "Details": "HIGH = inside an OSM locality polygon; LOW = from the record's own source "
+                            "data or the nearest OSM locality within 1 km (see Parent Source); "
+                            "NOT_FOUND = no source available, left blank."})
+    rows.append({"Item": "Records by source", "Details": "; ".join(f"{k}: {v}" for k, v in sorted(sources.items()))})
+    rows.append({"Item": "Exported at", "Details": time.strftime("%Y-%m-%d %H:%M:%S")})
+    return rows
 
 
 def save_area_to_kml(areas: List[Dict[str, Any]], filepath: str):

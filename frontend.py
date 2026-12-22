@@ -458,12 +458,21 @@ def read_locations_from_file(filepath: str, filter_status: tuple[str, ...] | Non
                 if "delhi" in parents_str:
                     default_city = "Delhi"
 
+        # Exports leave Parent Area blank when no locality is known: use the row's own
+        # District as search context instead (never invented).
+        district_col = next((col for col in df.columns if _normalize_location_col(col) == "district"), None)
+        if not default_city and district_col is not None:
+            if "delhi" in " ".join(df[district_col].dropna().astype(str).str.lower()):
+                default_city = "Delhi"
+
         results = []
         for _, row in target_df.iterrows():
             nm = _clean_location_val(row.get(area_name_col))
             if not nm:
                 continue
             pr = _clean_location_val(row.get(parent_area_col)) if parent_area_col else ""
+            if not pr and district_col is not None:
+                pr = _clean_location_val(row.get(district_col))
             q = format_block_query(nm, parent=pr, default_city=default_city)
             if q:
                 results.append(q)
