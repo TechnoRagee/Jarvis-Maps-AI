@@ -1,0 +1,29 @@
+"""
+utils.gis
+---------
+Independent India GIS database for Jarvis Maps AI (GIS phase P1).
+
+- Its own SQLite file, jarvis_gis.db, under %LOCALAPPDATA%\\JarvisMapsAI\\GIS\\ (also in
+  development; override with JARVIS_GIS_DIR). It never opens jarvis_maps.db.
+- Never imports utils.db_handler, tkinter, GeoPandas or GDAL. Runtime dependencies are only
+  the standard library, sqlite3 (RTree + FTS5), Shapely and PyProj.
+- Imports run in a separate staging database per run and are copied into the live database
+  in one transaction, after a backup, only when the run has been validated.
+
+Nothing in the existing application imports this package yet (no behaviour change).
+
+Modules in P1:
+  gis_config              paths, path guards, CRS constants
+  gis_database            schema, connections, integrity checks, backup and restore
+  geometry_handler        WKB <-> Shapely, bounding boxes, validity (flagged, never silent)
+  coordinate_transformer  PyProj transforms, UTM zone choice, geodesic area / length
+  gis_repository          writing features (bbox from geometry) and reading active features
+  spatial_engine          RTree candidates + exact Shapely checks
+  gis_search              FTS5 name search over active runs
+  gis_importer            source registry, runs, staging, activation, rollback, purge
+
+Later stages (not in P1): gis_validator, gis_deduplication, locality_resolver (GIS),
+gis_exporter, gis_coverage.
+"""
+
+SCHEMA_VERSION = 1
