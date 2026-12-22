@@ -5587,6 +5587,22 @@ class JarvisApp:
         )
         self.area_send_bnd_btn.pack(side="right", padx=(8, 0))
 
+        self.area_stop_event = threading.Event()
+        self.area_stop_btn = tk.Button(
+            area_bar,
+            text="⏸  Stop",
+            font=FONT_BTN,
+            bg=BG_INPUT,
+            fg=TEXT_GRAY,
+            relief="flat",
+            cursor="hand2",
+            padx=14,
+            pady=8,
+            state="disabled",
+            command=self._area_stop
+        )
+        self.area_stop_btn.pack(side="right", padx=(8, 0))
+
         self.area_search_btn = tk.Button(
             area_bar,
             text="▶  Search Areas",
@@ -6374,6 +6390,9 @@ class JarvisApp:
         self.area_excel_btn.config(state="disabled")
         self.area_kml_btn.config(state="disabled")
         self.area_geojson_btn.config(state="disabled")
+        self.area_send_bnd_btn.config(state="disabled")
+        self.area_stop_event.clear()
+        self.area_stop_btn.config(state="normal", bg="#c0392b", fg="white")
 
         self.area_progress.start(10)
 
@@ -6390,6 +6409,7 @@ class JarvisApp:
     def _area_run(self, city, area_types, limit, source="hybrid", headless=True, state_code="", strict_boundary=True, location_type="City"):
         """Background thread for Area Explorer."""
 
+        results = []
         try:
             results = fetch_areas(
                 city=city,
@@ -6401,10 +6421,10 @@ class JarvisApp:
                 state_code=state_code,
                 strict_boundary=strict_boundary,
                 location_type=location_type,
-            )
+                stop_check=self.area_stop_event.is_set,
+            ) or []
 
-            self.area_results = results
-
+            # Hand results to the UI thread; it sets self.area_results in _area_show_results
             self.root.after(
                 0,
                 lambda: self._area_show_results(
@@ -6424,46 +6444,28 @@ class JarvisApp:
             )
 
         finally:
-            self.root.after(0, self.area_progress.stop)
-            self.root.after(
-                0,
-                lambda: self.area_search_btn.config(
-                    state="normal"
-                )
-            )
+            stopped = self.area_stop_event.is_set()
 
-            if self.area_results:
-                self.root.after(
-                    0,
-                    lambda: self.area_excel_btn.config(
-                        state="normal"
+            def _finish():
+                self.area_progress.stop()
+                self.area_search_btn.config(state="normal")
+                self.area_stop_btn.config(state="disabled", bg=BG_INPUT, fg=TEXT_GRAY)
+                if not results:
+                    self.area_status.config(
+                        text="⏹ Search stopped — no areas collected" if stopped else "⚠ No areas found"
                     )
-                )
-                self.root.after(
-                    0,
-                    lambda: self.area_kml_btn.config(
-                        state="normal"
+                elif stopped:
+                    self.area_status.config(
+                        text=f"⏹ Search stopped — showing {len(results)} areas collected so far"
                     )
-                )
-                self.root.after(
-                    0,
-                    lambda: self.area_geojson_btn.config(
-                        state="normal"
-                    )
-                )
-                self.root.after(
-                    0,
-                    lambda: self.area_status.config(
-                        text=f"✅ Found {len(self.area_results)} areas"
-                    )
-                )
-            else:
-                self.root.after(
-                    0,
-                    lambda: self.area_status.config(
-                        text="⚠ No areas found"
-                    )
-                )
+
+            self.root.after(0, _finish)
+
+    def _area_stop(self):
+        """Ask the running Area Explorer search to stop after its current step."""
+        self.area_stop_event.set()
+        self.area_stop_btn.config(state="disabled", bg=BG_INPUT, fg=TEXT_GRAY)
+        self.area_status.config(text="⏹ Stopping after the current step...")
 
     def _area_show_results(self, results, city, area_types):
         """Display Area Explorer results in the Treeview."""

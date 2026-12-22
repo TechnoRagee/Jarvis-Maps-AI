@@ -39,7 +39,73 @@ POI_BLOCKLIST = {
     "hotel", "motel", "guest house", "lodge", "resort",
     "gas station", "petrol pump", "cng station", "car wash", "auto repair",
     "car dealer", "motorcycle dealer", "parking",
+    # Government / civic offices are buildings, not areas
+    "government office", "city government office", "local government office",
+    "district office", "district government office", "police", "post office",
+    "courthouse", "municipal corporation", "registry office",
+    "corporate office", "embassy", "consulate",
+    # Short-stay accommodation and property businesses
+    "service apartment", "serviced apartment", "serviced accommodation",
+    "extended stay", "holiday home", "hostel", "paying guest", "real estate",
+    "property management", "estate agent", "travel agency",
+    # Misc businesses
+    "printing", "workshop", "factory", "manufacturer", "wholesaler", "supplier",
+    "temple", "gurudwara", "mosque", "church", "stadium", "metro station",
+    "bus stop", "railway station", "transit station", "driving test", "rto",
 }
+
+# Categories that are blocked only on an exact match (substring would hit "business park" etc.)
+POI_EXACT_BLOCKLIST = {"park", "office", "court", "garden", "playground"}
+
+# Names that describe a building / office / web-search phrase rather than an area
+NAME_BLOCKLIST_RE = re.compile(
+    r"\b("
+    r"office|offices|magistrate|dcp|sdm|police station|thana|chowki|special staff|"
+    r"post office|sub office|head office|zonal office|nagar nigam|municipal corporation|"
+    r"school|college|university|hospital|clinic|rto|test track|"
+    r"service apartments?|serviced apartments?|suites|hotel|guest ?house|hostel|pg|"
+    r"rent|rental|for sale|printing|workshop|calculator|template|photos|reviews|"
+    r"capcut|kaise|banaen|near me|places to visit|places near|areas near|sectors near|"
+    r"list of|pin ?code|census|video|today|location|pocket money|pocket books?"
+    r")\b",
+    re.I,
+)
+
+# Exact names that carry no area identity at all
+GENERIC_NAMES = {
+    "home", "house", "location", "flat", "flats", "apartment", "apartments",
+    "new apartment", "residential flats", "residential apartments", "residential complex",
+    "residential complexes", "society flat", "rental flats", "govt flats", "housing society",
+    "housing society ltd", "delhi apartments", "new delhi apartments", "quarter", "sda",
+}
+
+_PLUS_CODE_RE = re.compile(r"^[23456789CFGHJMPQRVWX]{2,8}\+[23456789CFGHJMPQRVWX]{2,3}\b", re.I)
+_PINCODE_RE = re.compile(r"^\d{6}$")
+
+# Major Indian cities that commonly leak into search suggestions for a different city
+_KNOWN_CITIES = (
+    "delhi", "new delhi", "gurgaon", "gurugram", "noida", "greater noida", "ghaziabad",
+    "faridabad", "chandigarh", "mohali", "panchkula", "mumbai", "navi mumbai", "thane",
+    "pune", "hinjewadi", "bangalore", "bengaluru", "hyderabad", "secunderabad", "chennai",
+    "kolkata", "salt lake", "jaipur", "lucknow", "ahmedabad", "surat", "indore", "bhopal",
+    "nagpur", "patna", "kanpur", "agra", "meerut", "dehradun", "ludhiana", "amritsar",
+    "kochi", "vizag", "visakhapatnam", "bhubaneswar", "guwahati", "ranchi", "raipur",
+)
+
+
+def mentions_other_city(text: str, city: str) -> bool:
+    """True if `text` names a known city other than the one being searched."""
+    t = f" {str(text or '').lower()} "
+    own = display_city_name(city).lower()
+    own_set = {own}
+    if own in ("delhi", "new delhi"):
+        own_set |= {"delhi", "new delhi"}
+    for c in _KNOWN_CITIES:
+        if c in own_set or (own and (c in own or own in c)):
+            continue
+        if re.search(rf"\b{re.escape(c)}\b", t):
+            return True
+    return False
 
 # Whitelist of terms that indicate genuine geographic areas, neighborhoods, and residential communities
 AREA_WHITELIST = {
@@ -58,9 +124,17 @@ def _is_area_category(category: str, name: str) -> bool:
     cat_lower = str(category or "").strip().lower()
     name_lower = str(name or "").strip().lower()
 
+    # Reject generic or non-area names regardless of category
+    if not name_lower or name_lower in GENERIC_NAMES:
+        return False
+    if NAME_BLOCKLIST_RE.search(name_lower):
+        return False
+
     # If category explicitly matches a blocked commercial POI
+    if cat_lower in POI_EXACT_BLOCKLIST:
+        return False
     for blocked in POI_BLOCKLIST:
-        if blocked in cat_lower:
+        if re.search(rf"\b{re.escape(blocked)}\b", cat_lower):
             return False
 
     # Check if category contains any positive area indicator
@@ -71,17 +145,16 @@ def _is_area_category(category: str, name: str) -> bool:
     # Check name heuristics if category is vague
     area_name_keywords = [
         "sector", "block", "pocket", "phase", "enclave", "colony", "vihar",
-        "nagar", "kunj", "puri", "heights", "towers", "apartments", "society",
+        "nagar", "kunj", "puri", "puram", "bagh", "heights", "towers", "tower",
+        "apartments", "apartment", "appartments", "appartment", "flats", "residency",
+        "cghs", "society",
         "village", "basti", "extension", "extn", "layout", "hills", "gardens",
         "district", "borough", "quarter", "subdivision", "ward"
     ]
     if any(re.search(rf"\b{kw}\b", name_lower) for kw in area_name_keywords):
         return True
 
-    # If no category was returned by Google Maps, default to True if name looks like an area
-    if not cat_lower:
-        return True
-
+    # No category and no area-like word in the name: not enough evidence that it is an area
     return False
 
 
@@ -89,41 +162,121 @@ def _clean_place_name(raw_name: str) -> str:
     """Normalize and clean place name."""
     name = str(raw_name or "").strip()
     name = re.sub(r"^(?:Sponsored|Ad)\s*·?\s*", "", name, flags=re.I).strip()
+    # Lost typographic apostrophes / dashes arrive as U+FFFD
+    name = name.replace("\ufffd", "'")
     name = re.sub(r"\s+", " ", name).strip(" ,.-")
     return name
 
 
+def display_city_name(city: str) -> str:
+    """'delhi, DL' -> 'Delhi'. Drops trailing state codes and tidies the case."""
+    parts = [p.strip() for p in str(city or "").split(",") if p.strip()]
+    if len(parts) > 1 and re.fullmatch(r"[A-Za-z]{2}", parts[-1]):
+        parts = parts[:-1]
+    if not parts:
+        return ""
+    first = parts[0]
+    return first.title() if first.islower() or first.isupper() else first
+
+
+def clean_parent_area(address: str, name: str, city: str) -> str:
+    """
+    Picks a usable parent locality out of a Google Maps card address line.
+    Skips plus codes, house / plot numbers, PIN codes and the place's own name.
+    Returns '' when nothing usable is found.
+    """
+    if not address:
+        return ""
+    city_disp = display_city_name(city).lower()
+    name_l = str(name or "").strip().lower()
+    city_words = {"delhi", "new delhi", city_disp} if city_disp else {"delhi", "new delhi"}
+
+    for raw_part in str(address).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        # Split words glued together by textContent: "Mayur ViharDelhi" -> "Mayur Vihar Delhi"
+        part = re.sub(r"([a-z])([A-Z])", r"\1 \2", part)
+        if part.lower() in city_words:
+            continue
+        # Drop a trailing city name: "Mayur Vihar Delhi" -> "Mayur Vihar" (longest first,
+        # so "Naraina New Delhi" loses "New Delhi", not just "Delhi")
+        for cw in sorted(city_words, key=len, reverse=True):
+            if cw and part.lower().endswith(" " + cw):
+                part = part[: -len(cw) - 1].strip()
+                break
+        pl = part.lower()
+        if _PLUS_CODE_RE.match(part) or _PINCODE_RE.match(part):
+            continue
+        # Landmarks / buildings are not parent localities; need a real word (3+ letters)
+        if NAME_BLOCKLIST_RE.search(pl) or re.search(r"\b(metro|station|building|gate no)\b", pl):
+            continue
+        if not re.search(r"[A-Za-z]{3,}", part):
+            continue
+        if re.search(r"\b(regd|off\.|plot|house no|h\.?no|flat no|shop no)\b", pl):
+            continue
+        # House / plot numbers: "14", "B1/04", "217B/430", "45-47", "L-1", "200 D"
+        if re.fullmatch(r"[A-Za-z]{0,3}[\s\-/]*\d+[A-Za-z0-9\s\-/]*", part) and len(part) <= 12:
+            continue
+        if sum(ch.isdigit() for ch in part) >= max(2, len(part) // 2):
+            continue
+        if len(part) < 3 or pl in city_words or pl == name_l:
+            continue
+        if pl in name_l or name_l in pl:
+            continue
+        return part
+    return ""
+
+
 def _infer_area_type(category: str, name: str) -> str:
-    """Map Google Maps category / name to normalized Area Explorer type."""
+    """Map Google Maps category / name to normalized Area Explorer type (word-boundary matching)."""
     cat = (category or "").lower()
     nm = (name or "").lower()
 
-    if "sector" in nm or "sector" in cat:
-        return "Sector"
-    if "block" in nm or "pocket" in nm or "block" in cat:
-        return "Block"
-    if "society" in cat or "society" in nm or "apartment" in cat or "condominium" in cat:
-        return "Society"
-    if "industrial" in cat or "industrial" in nm:
+    def has(word: str, text: str) -> bool:
+        return re.search(rf"\b{word}\b", text) is not None
+
+    if has("industrial", cat) or has("industrial", nm):
         return "Industrial Area"
-    if "market" in cat or "bazaar" in cat or "commercial" in cat:
+    if re.search(r"\bsec(?:tor)?[\s\-]*\d", nm) or has("sector", cat):
+        return "Sector"
+    if (re.search(r"\b(society|apartments?|appartments?|flats|residency|heights|towers?|cghs)\b", nm)
+            or any(k in cat for k in ("society", "apartment", "condominium", "housing complex"))):
+        return "Society"
+    if re.search(r"\b(block|pocket|pkt)\b", nm) or has("block", cat):
+        return "Block"
+    if re.search(r"\bphase[\s\-]*[0-9ivx]+\b", nm):
+        return "Phase"
+    if any(k in cat for k in ("market", "bazaar", "commercial", "shopping")) or re.search(r"\b(market|bazaar|bazar|mandi)\b", nm):
         return "Commercial / Market"
-    if "colony" in nm or "colony" in cat:
+    if has("colony", nm) or has("colony", cat):
         return "Colony"
-    if any(k in nm for k in ["nagar", "vihar", "enclave", "kunj", "puri", "bagh"]):
+    if re.search(r"\b(nagar|vihar|enclave|kunj|puri|puram|bagh)\b", nm):
         return "Nagar / Vihar"
     if "neighbourhood" in cat or "neighborhood" in cat:
         return "Neighbourhood"
-    if "suburb" in cat or "borough" in cat or "quarter" in cat:
+    if any(k in cat for k in ("suburb", "borough", "quarter")):
         return "Suburb"
-    if "ward" in cat or "ward" in nm:
+    if re.search(r"\bward[\s\-]*\d", nm) or has("ward", cat):
         return "Ward"
-    if "village" in cat or "village" in nm:
+    if has("village", cat) or has("village", nm):
         return "Village"
-    if "township" in cat or "township" in nm:
+    if has("township", cat) or has("township", nm):
         return "Township"
 
     return "Locality"
+
+
+_SUBAREA_SEED_WORDS = {
+    "area", "areas", "locality", "localities", "nagar", "colony", "colonies", "sector", "sectors",
+    "vihar", "enclave", "layout", "peth", "puram", "block", "pocket", "phase",
+}
+_SUBAREA_JUNK_WORDS = {
+    "name", "names", "aqi", "address", "demolition", "regularization", "regularisation", "rich",
+    "top", "best", "safe", "live", "visit", "affected", "protest", "rate", "rates", "price",
+    "prices", "rent", "property", "flood", "crime", "near", "list", "map",
+    "of", "length", "parts", "different", "lounge", "chaat", "chat", "station", "airport", "dps",
+}
 
 
 def fetch_dynamic_indian_subareas(city: str, max_items: int = 25) -> list[str]:
@@ -188,6 +341,19 @@ def fetch_dynamic_indian_subareas(city: str, max_items: int = 25) -> list[str]:
                         if cand.lower().startswith(pfx):
                             cand = cand[len(pfx):].strip()
                     cand = re.sub(r"\s+", " ", cand).strip(" ,.-")
+                    # Only short place-like phrases; no web-search phrasing or other cities
+                    if (NAME_BLOCKLIST_RE.search(cand) or len(cand.split()) > 4
+                            or mentions_other_city(cand, clean_city)):
+                        continue
+                    words = cand.lower().split()
+                    # "<seed word> <something>" is the search phrase echoed back
+                    # ("Areas Aqi", "Colony Demolition", "Sector 62"), not a sub-area name.
+                    if not words or words[0] in _SUBAREA_SEED_WORDS or any(w in _SUBAREA_JUNK_WORDS for w in words):
+                        continue
+                    # Must be a completed place name containing a locality word ("Rk Puram",
+                    # "Mahavir Enclave"), not a prefix match like "Petha" from the "peth" seed.
+                    if not any(w in _SUBAREA_SEED_WORDS for w in words[1:]):
+                        continue
                     if len(cand) >= 3 and cand.lower() not in seen and cand.lower() != clean_city.lower():
                         seen.add(cand.lower())
                         discovered.append(cand.title())
@@ -203,10 +369,17 @@ def fetch_dynamic_indian_subareas(city: str, max_items: int = 25) -> list[str]:
 
 def fetch_google_autocomplete_sectors(city: str, sub_areas: list[str] = None, max_sectors: int = 100) -> list[str]:
     """
-    Rapidly discover numbered sectors, phases, pockets, and blocks for ANY Indian city
-    via Google Suggest RPC. Returns list of discovered sector/pocket names.
+    Discover candidate numbered sectors / phases / pockets / blocks for a city via Google Suggest.
+
+    Returns canonical *search terms* such as "Sector 12" or "Mayur Vihar Pocket 1". These are
+    NOT areas: suggestions are free-text web searches ("Delhi Pocket Calculator", "Places to
+    visit near Sector 62 Noida"), so callers must look each term up on Google Maps and keep
+    it only if a real place with coordinates comes back.
     """
     clean_city = city.split(",")[0].strip()
+    city_l = clean_city.lower()
+    allowed_prefixes = [city_l] + [str(sa).strip().lower() for sa in (sub_areas or [])[:8] if sa]
+    unit_re = re.compile(r"^(sector|pocket|phase|block)\s*[-]?\s*([0-9]{1,3}[a-z]?|[a-z]|[ivx]{1,4})$", re.I)
     queries = [
         f"{clean_city} sector ",
         f"{clean_city} phase ",
@@ -234,14 +407,25 @@ def fetch_google_autocomplete_sectors(city: str, sub_areas: list[str] = None, ma
                 data = resp.json()
                 suggestions = data[1] if len(data) > 1 else []
                 for s in suggestions:
-                    s_clean = s.strip()
-                    if any(bad in s_clean.lower() for bad in ["route", "distance", "metro", "bus", "weather", "news", "timing", "price", "hotel", "school"]):
+                    s_clean = re.sub(r"\s+", " ", s.strip().lower())
+                    if any(bad in s_clean for bad in ["route", "distance", "metro", "bus", "weather", "news", "timing", "price", "hotel", "school"]):
                         continue
-                    m = re.search(r"(?:sector|pocket|phase|block)\s*[-]?\s*([0-9a-zA-Z]+)", s_clean, re.I)
-                    if m:
-                        discovered.add(s_clean.title())
-                        if len(discovered) >= max_sectors:
-                            break
+                    if NAME_BLOCKLIST_RE.search(s_clean) or mentions_other_city(s_clean, clean_city):
+                        continue
+                    # Must be "<city or sub-area> <unit> <id>" and nothing else
+                    prefix = next((p for p in sorted(allowed_prefixes, key=len, reverse=True)
+                                   if s_clean.startswith(p + " ")), None)
+                    if not prefix:
+                        continue
+                    rest = s_clean[len(prefix):].strip()
+                    m = unit_re.match(rest)
+                    if not m:
+                        continue
+                    unit = f"{m.group(1).title()} {m.group(2).upper() if len(m.group(2)) <= 2 and m.group(2).isalpha() else m.group(2)}"
+                    term = unit if prefix == city_l else f"{prefix.title()} {unit}"
+                    discovered.add(term)
+                    if len(discovered) >= max_sectors:
+                        break
         except Exception:
             pass
         if len(discovered) >= max_sectors:
@@ -284,6 +468,18 @@ class GoogleMapsWebExplorer:
             target_types = [str(area_types).strip().lower()]
         else:
             target_types = ["locality", "sector", "neighbourhood", "colony", "society"]
+
+        # Accept both the UI-style keys and area_explorer's canonical keys
+        # (e.g. "commercial_market" and "market_mandi" both mean markets).
+        _key_aliases = {
+            "market_mandi": "commercial_market", "market": "commercial_market",
+            "nagar": "nagar_vihar", "vihar": "nagar_vihar", "enclave": "nagar_vihar",
+            "industrial": "industrial_area", "tehsil": "tehsil_taluk", "taluk": "tehsil_taluk",
+            "neighborhood": "neighbourhood", "basti": "basti_mohalla", "hamlet_basti": "basti_mohalla",
+            "institutional_area": "institutional", "zone": "zone_circle", "pincode_area": "pincode_zone",
+        }
+        target_types = list({_key_aliases.get(t, t) for t in target_types})
+        parent_fallback = display_city_name(city) or city
 
         is_max = limit is None or (isinstance(limit, (int, float)) and limit <= 0)
         target_limit = 3500 if is_max else max(10, int(limit))
@@ -378,6 +574,26 @@ class GoogleMapsWebExplorer:
                 queries.append(f"tehsils in {city}")
                 queries.append(f"taluks in {city}")
 
+            if any(t in target_types for t in ["town", "all"]):
+                queries.append(f"towns in {city}")
+
+            if any(t in target_types for t in ["zone_circle", "all"]):
+                queries.append(f"zones in {city}")
+
+            if any(t in target_types for t in ["basti_mohalla", "all"]):
+                queries.append(f"bastis in {city}")
+                queries.append(f"mohallas in {city}")
+
+            if any(t in target_types for t in ["institutional", "all"]):
+                queries.append(f"institutional areas in {city}")
+
+            if any(t in target_types for t in ["township", "all"]):
+                queries.append(f"townships in {city}")
+
+            if any(t in target_types for t in ["block", "phase", "all"]):
+                queries.append(f"blocks in {city}")
+                queries.append(f"pockets in {city}")
+
             # Also add direct queries for discovered dynamic sub-localities
             for sl in sub_localities[:6]:
                 queries.append(f"areas in {sl}, {city}")
@@ -389,23 +605,19 @@ class GoogleMapsWebExplorer:
 
         try:
             # ── PASS 1: Sector Autocomplete Discovery ──────────────────────
+            # Suggestions are only search *terms*. Each one is looked up on Google Maps in
+            # PASS 2, and kept only if a real place with coordinates comes back.
             if any(t in target_types for t in ["sector", "block", "phase", "all"]) and not is_pan_india:
                 self.log(f"⚡ Discovering numbered sectors & pockets in {city} via Google Autocomplete...", "info")
                 quick_sectors = fetch_google_autocomplete_sectors(city, sub_localities[:8])
                 if quick_sectors:
-                    self.log(f"   Discovered {len(quick_sectors)} sectors from autocomplete", "info")
+                    self.log(f"   {len(quick_sectors)} sector/pocket names to verify on Google Maps", "info")
+                    existing_q = {q.lower() for q in queries}
                     for q_sec in quick_sectors:
-                        key = (q_sec.lower(), 0, 0)
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            all_results.append({
-                                "name": q_sec,
-                                "parent_area": city,
-                                "type": "Sector",
-                                "latitude": None,
-                                "longitude": None,
-                                "google_maps_url": f"https://www.google.com/maps/search/?api=1&query={requests.utils.quote(q_sec + ' ' + city)}",
-                            })
+                        q = f"{q_sec}, {parent_fallback}"
+                        if q.lower() not in existing_q:
+                            existing_q.add(q.lower())
+                            queries.append(q)
 
             # ── PASS 2: Search Feed Crawler ────────────────────────────────
             for q_idx, query in enumerate(queries, start=1):
@@ -452,16 +664,26 @@ class GoogleMapsWebExplorer:
                     try:
                         title_el = driver.find_elements(By.CSS_SELECTOR, "h1.DUwDvf, h1.fontHeadlineLarge")
                         if title_el:
-                            direct_name = title_el[0].text.strip()
-                            lat, lng, _ = _extract_coords(driver.current_url, allow_viewport_fallback=True)
-                            if direct_name and lat is not None and lng is not None:
+                            direct_name = _clean_place_name(title_el[0].text)
+                            direct_cat = ""
+                            try:
+                                cat_el = driver.find_elements(By.CSS_SELECTOR, "button.DkEaL, span.DkEaL")
+                                if cat_el:
+                                    direct_cat = cat_el[0].text.strip()
+                            except Exception:
+                                pass
+                            # Only a real place pin, never the map viewport centre
+                            lat, lng, _ = _extract_coords(driver.current_url, allow_viewport_fallback=False)
+                            if (direct_name and lat is not None and lng is not None
+                                    and _is_area_category(direct_cat, direct_name)
+                                    and not mentions_other_city(direct_name, city)):
                                 key = (direct_name.lower(), round(lat, 4), round(lng, 4))
                                 if key not in seen_keys:
                                     seen_keys.add(key)
                                     all_results.append({
                                         "name": direct_name,
-                                        "parent_area": city,
-                                        "type": _infer_area_type("", direct_name),
+                                        "parent_area": parent_fallback,
+                                        "type": _infer_area_type(direct_cat, direct_name),
                                         "latitude": lat,
                                         "longitude": lng,
                                         "google_maps_url": driver.current_url,
@@ -497,27 +719,22 @@ class GoogleMapsWebExplorer:
                         # Apply POI Filter
                         if not _is_area_category(category, name):
                             continue
+                        if mentions_other_city(name, city):
+                            continue
 
-                        # Extract coords
-                        lat, lng, _ = _extract_coords(href, allow_viewport_fallback=True)
+                        # Extract the place's own pin from its link. Never fall back to the
+                        # map viewport: that would stamp the same wrong point on many rows.
+                        lat, lng, _ = _extract_coords(href, allow_viewport_fallback=False)
                         if lat is None or lng is None:
-                            # Try parsing current URL as viewport fallback
-                            lat, lng, _ = _extract_coords(driver.current_url, allow_viewport_fallback=True)
+                            continue
 
-                        key = (name.lower(), round(lat or 0, 4), round(lng or 0, 4))
+                        key = (name.lower(), round(lat, 4), round(lng, 4))
                         if key in seen_keys:
                             continue
 
                         seen_keys.add(key)
                         area_type = _infer_area_type(category, name)
-                        parent = city
-
-                        # Detect parent locality from address if present
-                        address = card.get("address", "")
-                        if address and "," in address:
-                            addr_parts = [p.strip() for p in address.split(",") if p.strip()]
-                            if len(addr_parts) >= 2 and addr_parts[0].lower() != name.lower():
-                                parent = addr_parts[0]
+                        parent = clean_parent_area(card.get("address", ""), name, city) or parent_fallback
 
                         all_results.append({
                             "name": name,

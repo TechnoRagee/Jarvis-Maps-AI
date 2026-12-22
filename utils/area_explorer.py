@@ -565,6 +565,16 @@ def init_area_harvest_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             except Exception:
                 pass
 
+        # Which records each checkpoint tile produced. area_explorer_results is keyed by osm_id
+        # alone, so its tile_id column is overwritten whenever another region re-discovers the
+        # same object; this link table keeps every tile's own list for resume.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS area_tile_records (
+                tile_id TEXT NOT NULL,
+                osm_id TEXT NOT NULL,
+                PRIMARY KEY (tile_id, osm_id)
+            )
+        """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_state ON area_explorer_results (state_code);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_district ON area_explorer_results (district);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_area_city ON area_explorer_results (city);")
@@ -650,6 +660,10 @@ def save_area_records_batch(conn: sqlite3.Connection, records: List[AreaRecord])
                     state_membership, hierarchy_confidence, created_at
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, rows)
+            conn.executemany(
+                "INSERT OR IGNORE INTO area_tile_records (tile_id, osm_id) VALUES (?, ?)",
+                [(row[26], row[0]) for row in rows if row[26]],
+            )
     except Exception as e:
         _safe_print(f"Warning: Failed to insert area records batch: {e}")
 
@@ -1052,12 +1066,25 @@ def fetch_overpass_with_backoff(
     Distinguishes timeout/HTTP error from genuine empty result. (Req 11)
     """
     delay = initial_delay
+    last_problem = ""
     for attempt in range(max_retries):
         server = OVERPASS_SERVERS[attempt % len(OVERPASS_SERVERS)]
         try:
             resp = requests.post(server, data={"data": query}, headers=HEADERS, timeout=120)
             if resp.status_code == 200:
-                return resp, ""
+                # Overpass reports timeouts / memory exhaustion as HTTP 200 with a "remark"
+                # and partial or empty elements. Treating that as success marked whole
+                # tiles COMPLETED with 0 results (e.g. north Delhi). Retry instead.
+                problem = _overpass_payload_problem(resp)
+                if not problem:
+                    return resp, ""
+                if log:
+                    log(f"[RETRY] attempt {attempt+1}/{max_retries} — {server} returned an incomplete "
+                        f"result ({problem}). Waiting {delay:.1f}s...", "warn")
+                last_problem = problem
+                time.sleep(delay)
+                delay *= 1.8
+                continue
             elif resp.status_code in (429, 504, 502, 503):
                 if log:
                     log(f"[RETRY] attempt {attempt+1}/{max_retries} — mirror {server} returned {resp.status_code}. Waiting {delay:.1f}s...", "warn")
@@ -1072,7 +1099,21 @@ def fetch_overpass_with_backoff(
                 log(f"[RETRY] attempt {attempt+1}/{max_retries} — {server} error: {e}. Waiting {delay:.1f}s...", "warn")
             time.sleep(delay)
             delay *= 1.8
-    return None, "EXHAUSTED"
+    return None, (f"INCOMPLETE_{last_problem}" if last_problem else "EXHAUSTED")
+
+
+def _overpass_payload_problem(resp: requests.Response) -> str:
+    """Returns '' for a complete Overpass JSON payload, else a short reason."""
+    try:
+        data = resp.json()
+    except Exception:
+        return "non-JSON response"
+    if not isinstance(data, dict) or "elements" not in data:
+        return "missing elements"
+    remark = str(data.get("remark") or "").lower()
+    if remark and any(w in remark for w in ("runtime error", "timed out", "timeout", "out of memory", "query run out")):
+        return f"remark: {remark[:80]}"
+    return ""
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1114,6 +1155,13 @@ class QuadTile:
             QuadTile(f"{self.tile_id}_SW", self.south, self.west, ml, mn, d, self.tile_id),
             QuadTile(f"{self.tile_id}_SE", self.south, mn, ml, self.east, d, self.tile_id),
         ]
+
+
+def region_tile_prefix(region_name: str, bbox: List[float]) -> str:
+    """Stable per-region tile-ID prefix, e.g. 'R3f9a1c2e_'. Same region + bbox -> same prefix."""
+    import hashlib
+    key = f"{str(region_name).strip().lower()}|{','.join(f'{float(x):.4f}' for x in bbox)}"
+    return "R" + hashlib.md5(key.encode("utf-8")).hexdigest()[:8] + "_"
 
 
 def build_stage_a_query(tile: QuadTile, timeout_sec: int = 90) -> str:
@@ -1361,28 +1409,43 @@ def harvest_region_exhaustive(
     # Resume: load existing checkpoints (Req 2)
     existing_checkpoints: Dict[str, Dict[str, Any]] = {}
     if resume:
-        existing_checkpoints = load_checkpoint_tiles(conn, region_name)
+        # Only this region's own scoped tiles; legacy unscoped "T0..." rows are ignored
+        # because other regions overwrote them.
+        prefix = region_tile_prefix(region_name, bbox)
+        existing_checkpoints = {
+            tid: t for tid, t in load_checkpoint_tiles(conn, region_name).items()
+            if tid.startswith(prefix)
+        }
         completed_ids = {tid for tid, t in existing_checkpoints.items() if t["status"] == "COMPLETED"}
         report.completed_tiles = len(completed_ids)
         if completed_ids:
             log(f"[CHECKPOINT] Resuming — {len(completed_ids)} tiles already completed, skipping them.", "info")
 
-    # Initialize tile queue — skip already COMPLETED or SPLIT tiles
-    root_tile = QuadTile("T0", bbox[0], bbox[1], bbox[2], bbox[3], depth=0)
+    # Initialize tile queue. Tile IDs are scoped to the region (and its bbox) because
+    # tile_id is the checkpoint table's primary key: a bare "T0" was shared by every city,
+    # so one city's run overwrote another's checkpoints.
+    root_tile = QuadTile(region_tile_prefix(region_name, bbox) + "T0",
+                         bbox[0], bbox[1], bbox[2], bbox[3], depth=0)
     tile_queue: List[QuadTile] = []
-    if root_tile.tile_id in existing_checkpoints:
-        cp = existing_checkpoints[root_tile.tile_id]
-        if cp["status"] not in ("COMPLETED", "SPLIT"):
-            tile_queue.append(root_tile)
-        elif cp["status"] == "SPLIT":
-            # Re-queue sub-tiles that aren't completed
-            for tid, t in existing_checkpoints.items():
-                if t.get("parent_tile_id") == root_tile.tile_id and t["status"] not in ("COMPLETED", "SPLIT"):
-                    b = t["bbox"]
-                    tile_queue.append(QuadTile(tid, b[0], b[1], b[2], b[3], t["depth"], root_tile.tile_id))
-    else:
-        tile_queue.append(root_tile)
-        save_checkpoint(conn, root_tile.tile_id, region_name, root_tile.bbox, "PENDING", 0, 0)
+
+    def _queue_unfinished(tile: QuadTile):
+        """Walk the whole split tree and queue every tile that is not finished."""
+        cp = existing_checkpoints.get(tile.tile_id)
+        status = cp["status"] if cp else None
+        if status == "SPLIT":
+            for q in tile.split_quadrants():
+                _queue_unfinished(q)
+        elif status in ("COMPLETED", "DENSITY_LIMITED"):
+            return
+        else:  # missing, PENDING, crashed PROCESSING, or FAILED (retried on resume)
+            tile_queue.append(tile)
+            if not cp or status == "FAILED":
+                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "PENDING", 0,
+                                tile.depth, tile.parent_tile_id)
+
+    _queue_unfinished(root_tile)
+    if tile_queue and existing_checkpoints:
+        log(f"[CHECKPOINT] Re-queued {len(tile_queue)} unfinished tile(s) from the previous run.", "info")
 
     report.total_tiles_planned = max(1, len(tile_queue) + report.completed_tiles)
 
@@ -1663,6 +1726,54 @@ def fetch_city_boundary(city: str, country_code: str = DEFAULT_COUNTRY_CODE,
         return {"bbox": None, "area_id": None, "polygon_geom": None, "display": clean_city, "state": "", "state_code": "", "district": ""}
 
 
+def fetch_pincode_boundary(pincode: str, state_code: str = "",
+                           log_callback: Optional[Callable] = None,
+                           half_size_deg: float = 0.03) -> Dict[str, Any]:
+    """
+    Resolves an Indian PIN code to a search box via Nominatim's postalcode search.
+    PIN codes rarely have polygons in OSM, so a ~3 km box around the PIN's point is used
+    and polygon_geom stays None (strict filtering then falls back to the state boundary).
+    """
+    def log(msg, level="info"):
+        if log_callback:
+            log_callback(msg, level)
+
+    pin = re.sub(r"\D", "", str(pincode or ""))
+    empty = {"bbox": None, "area_id": None, "polygon_geom": None, "display": pin,
+             "state": "", "state_code": "", "district": ""}
+    if len(pin) != 6:
+        log(f"❌ '{pincode}' is not a 6-digit Indian PIN code.", "error")
+        return empty
+    try:
+        resp = requests.get(
+            NOMINATIM_URL,
+            params={"postalcode": pin, "country": "India", "format": "json",
+                    "addressdetails": 1, "limit": 1},
+            headers=HEADERS, timeout=25,
+        )
+        resp.raise_for_status()
+        items = resp.json()
+        if not items:
+            log(f"⚠️ PIN code {pin} not found in OpenStreetMap.", "warn")
+            return empty
+        it = items[0]
+        lat, lon = float(it["lat"]), float(it["lon"])
+        addr = it.get("address", {})
+        sc, sn = normalize_state_code(addr.get("ISO3166-2-lvl4") or addr.get("state") or state_code)
+        return {
+            "bbox": [lat - half_size_deg, lon - half_size_deg, lat + half_size_deg, lon + half_size_deg],
+            "area_id": None,
+            "polygon_geom": None,
+            "display": f"PIN {pin}",
+            "state": sn or addr.get("state", ""),
+            "state_code": sc,
+            "district": addr.get("state_district") or addr.get("district") or "",
+        }
+    except Exception as e:
+        log(f"⚠️ Error resolving PIN code {pin}: {e}", "warn")
+        return empty
+
+
 # ─────────────────────────────────────────────────────────────
 #  STAGE-2 POLYGON RESOLVER (Req 6 — spatially scored)
 # ─────────────────────────────────────────────────────────────
@@ -1759,6 +1870,14 @@ def fetch_areas(
     is_all_types = not target_types
 
     city_clean = city.strip().lower()
+    is_pincode = (str(location_type or "").strip().lower() == "pincode"
+                  or re.fullmatch(r"\d{6}", city_clean) is not None)
+
+    def _resolve_boundary() -> Dict[str, Any]:
+        if is_pincode:
+            return fetch_pincode_boundary(city.strip(), state_code=state_code, log_callback=log)
+        return fetch_city_boundary(city, state_code=state_code, log_callback=log)
+
 
     # Nationwide mode (Req 15)
     if city_clean in ("india", "whole india", "all india", "bharat"):
@@ -1781,7 +1900,7 @@ def fetch_areas(
 
     # State mode
     matched_sc: Optional[str] = None
-    for sc, info in INDIA_STATES_REGISTRY.items():
+    for sc, info in ([] if is_pincode else INDIA_STATES_REGISTRY.items()):
         if (city_clean == info["name"].lower() or
                 city_clean == f"{info['name'].lower()} state" or
                 city_clean == sc.lower()):
@@ -1798,8 +1917,8 @@ def fetch_areas(
         )
         return [r.to_dict() for r in records]
 
-    # City / locality mode
-    boundary = fetch_city_boundary(city, state_code=state_code, log_callback=log)
+    # City / locality / pincode mode
+    boundary = _resolve_boundary()
     if not boundary.get("bbox"):
         log(f"❌ Could not resolve boundary for '{city}'.", "error")
         return []
@@ -1816,6 +1935,8 @@ def fetch_areas(
         res_dicts = [r.to_dict() for r in records]
         if strict_boundary and boundary.get("polygon_geom"):
             res_dicts = [r for r in res_dicts if is_point_inside_boundary(r["latitude"], r["longitude"], boundary["polygon_geom"])]
+        if limit:
+            res_dicts = res_dicts[:limit]
         return res_dicts
 
     # Single-pass bounded query for small limits
@@ -1829,8 +1950,10 @@ def fetch_areas(
       way["landuse"~"^(residential|industrial|commercial)$"]["name"]{bf};
       relation["boundary"="administrative"]["admin_level"~"^(8|9|10)$"]{bf};
     );
-    out geom qt {limit};
+    out geom qt;
     """
+    # No count on `out`: Overpass would cut raw objects (many unnamed or outside the
+    # boundary) before our filters run. The limit is applied to kept results below.
     log(f"🔍 Searching up to {limit} areas in {city}...", "info")
     resp, fail_reason = fetch_overpass_with_backoff(query, max_retries=3, log=log)
     if not resp:
@@ -1842,6 +1965,8 @@ def fetch_areas(
     seen: Set[Tuple] = set()
 
     for el in elements:
+        if limit and len(results) >= limit:
+            break
         tags = el.get("tags", {})
         name, name_en, name_native, vernacular = extract_multilingual_names(tags)
         if not name:
