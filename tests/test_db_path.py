@@ -22,9 +22,13 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 
-def _db_content(path):
+def _db_content(path, immutable=False):
+    """Tables + row counts, read-only. immutable=True for the real jarvis_maps.db: SQLite then
+    creates no -wal/-shm files next to it. Not used for databases this test writes (a WAL
+    with un-checkpointed rows would be ignored)."""
     import pathlib
-    c = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    mode = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    c = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + mode, uri=True)
     t = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
     out = {x: c.execute(f"SELECT COUNT(*) FROM [{x}]").fetchone()[0] for x in t}
     c.close()
@@ -32,7 +36,7 @@ def _db_content(path):
 
 
 MAIN_DB = os.path.join(ROOT, "jarvis_maps.db")
-MAIN_BEFORE = _db_content(MAIN_DB) if os.path.exists(MAIN_DB) else None
+MAIN_BEFORE = _db_content(MAIN_DB, immutable=True) if os.path.exists(MAIN_DB) else None
 
 PASS, FAIL = "[PASS]", "[FAIL]"
 results = []
@@ -122,7 +126,7 @@ check("H3: the History tab (db_handler) sees those checkpoints in the same file"
 check("H4: the D2 guard still holds: no area_tile_records table is created", "area_tile_records" not in content)
 
 check("P1: the real jarvis_maps.db content is unchanged",
-      MAIN_BEFORE is None or _db_content(MAIN_DB) == MAIN_BEFORE)
+      MAIN_BEFORE is None or _db_content(MAIN_DB, immutable=True) == MAIN_BEFORE)
 
 print("\n" + "=" * 60)
 print(f"RESULT: {sum(results)} PASSED / {len(results) - sum(results)} FAILED / {len(results)} TOTAL")

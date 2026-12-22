@@ -35,7 +35,7 @@ def _md5(path):
 def _db_content(path):
     """Logical content of the main DB (tables + row counts), read-only."""
     import pathlib
-    c = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    c = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)  # immutable: no -wal/-shm next to jarvis_maps.db
     t = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
     out = {x: c.execute(f"SELECT COUNT(*) FROM [{x}]").fetchone()[0] for x in t}
     c.close()
