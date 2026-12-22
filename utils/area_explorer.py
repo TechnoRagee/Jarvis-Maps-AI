@@ -2168,7 +2168,7 @@ def _dedupe_area_dicts(records: List[Dict[str, Any]], city: str = "",
 
 
 def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
-                        log: Callable[[str, str], None], max_enrich: int = 120,
+                        log: Callable[[str, str], None], max_enrich: int = 300,
                         stop_check: Optional[Callable[[], bool]] = None,
                         offline_only: bool = False) -> None:
     """
