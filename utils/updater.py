@@ -26,7 +26,7 @@ import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 
-CURRENT_VERSION = "1.1.1"
+CURRENT_VERSION = "1.2.0"
 DEFAULT_UPDATE_URL = os.getenv(
     "JARVIS_UPDATE_URL",
     "https://jarvis-maps-ai.vercel.app/version.json",
