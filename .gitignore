@@ -80,6 +80,8 @@ test.txt
 build/
 dist/
 *.spec
+# The app's PyInstaller build spec is versioned (other .spec files stay ignored)
+!JarvisMapsAI.spec
 
 # IDE & OS files
 .vscode/
