@@ -77,7 +77,26 @@ HEADERS = {
     "User-Agent": "JarvisMapsAI/3.1 (Exhaustive Indian Spatial Engine; mailto:support@jarvismaps.ai)"
 }
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jarvis_maps.db")
+def resolve_main_db_path() -> str:
+    """
+    The application's main database file, exactly as utils.db_handler uses it (single source
+    of truth): JARVIS_DB_FILE if set; %LOCALAPPDATA%\\JarvisMapsAI\\jarvis_maps.db in the
+    installed app; <project>/jarvis_maps.db in development.
+
+    Before this, the harvest always used <code folder>/jarvis_maps.db. In the installed app that
+    is PyInstaller's temporary extraction folder, so checkpoints and harvested areas were lost
+    after every run and never matched what the rest of the app (History tab) reads.
+    """
+    try:
+        import utils.db_handler as _dbh
+        return _dbh.DB_FILE
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jarvis_maps.db")
+
+
+# Kept for compatibility with code that imports it; init_area_harvest_db() resolves the path
+# again at call time.
+DB_PATH = resolve_main_db_path()
 
 # ─────────────────────────────────────────────────────────────
 #  36 STATES & UNION TERRITORIES — with OSM relation IDs (Req 1)
@@ -560,9 +579,13 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
         return False
 
 
-def init_area_harvest_db(db_path: str = DB_PATH) -> sqlite3.Connection:
-    """Initialize SQLite tables. Schema includes parent_tile_id and PROCESSING/DENSITY_LIMITED. (Req 2)"""
-    conn = sqlite3.connect(db_path, timeout=60.0)
+def init_area_harvest_db(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """
+    Initialize SQLite tables. Schema includes parent_tile_id and PROCESSING/DENSITY_LIMITED. (Req 2)
+    Without db_path, uses the application's main database (resolve_main_db_path), the same
+    file the rest of the app reads - also in the installed app.
+    """
+    conn = sqlite3.connect(db_path or resolve_main_db_path(), timeout=60.0)
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     with conn:
