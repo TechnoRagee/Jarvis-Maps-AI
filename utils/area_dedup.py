@@ -14,6 +14,8 @@ Rules
       the known districts agree.
 - Records with the same name that fail these rules are kept as separate places.
 - Near misses are never merged; they are flagged as "Possible Duplicate" (A3).
+- Records carrying the same OSM ID or Google place ID are one place by identity and are
+  merged first (rule "same_source_id"), whatever their names.
 - Every merge is recorded in an audit trail that travels with the kept record (A3).
 - The kept record keeps its own source ID and geometry; nothing is filled in from
   the merged record (no fabricated values).
@@ -276,10 +278,15 @@ def _priority(rec: Dict[str, Any], index: int, geom: Any) -> Tuple[int, int, int
     return has_poly, is_osm, index
 
 
+def _uid(rec: Dict[str, Any]) -> str:
+    from utils.area_identity import unique_id
+    return rec.get("unique_id") or unique_id(rec)
+
+
 def _describe(rec: Dict[str, Any], dist: Optional[float]) -> str:
-    sid = source_id(rec) or "no source id"
+    uid = _uid(rec) or source_id(rec) or "no ID"
     d = f", {int(round(dist))} m" if dist is not None else ""
-    return f"{rec.get('name', '')} ({sid}{d})"
+    return f"{rec.get('name', '')} ({uid}{d})"
 
 
 def dedupe_records(
@@ -314,7 +321,56 @@ def dedupe_records(
             geoms[j] = _geometry(records[j])
         return geoms[j]
 
+    def record_merge(r_i: int, i: int, rule: str, dist: Optional[float], key: str) -> None:
+        merged_into[i] = r_i
+        kept, gone = records[r_i], records[i]
+        row = {
+            "Kept Name": kept.get("name", ""),
+            "Kept Source": kept.get("source", ""),
+            "Kept Source ID": source_id(kept),
+            "Kept Unique ID": _uid(kept),
+            "Merged Name": gone.get("name", ""),
+            "Merged Source": gone.get("source", ""),
+            "Merged Source ID": source_id(gone),
+            "Merged Unique ID": _uid(gone),
+            "Merged Latitude": gone.get("latitude", ""),
+            "Merged Longitude": gone.get("longitude", ""),
+            "Distance (m)": round(dist, 1) if dist is not None else "",
+            "Rule": rule,
+            "Name Key": key,
+            "Merged At": now,
+        }
+        audit_rows.append(row)
+        kept.setdefault("merge_audit", []).append(row)
+        ids = [s for s in str(kept.get("merged_source_ids") or "").split("; ") if s]
+        sid = source_id(gone)
+        if sid and sid not in ids:
+            ids.append(sid)
+        kept["merged_source_ids"] = "; ".join(ids)
+        if str(gone.get("name", "")).strip() and gone.get("name", "").strip().lower() != str(kept.get("name", "")).strip().lower():
+            akas = [s for s in str(kept.get("also_known_as") or "").split("; ") if s]
+            if gone["name"].strip() not in akas:
+                akas.append(gone["name"].strip())
+            kept["also_known_as"] = "; ".join(akas)
+
+    # Identity first: the same OSM object or Google place reported twice is one place,
+    # whatever names the two copies carry.
+    by_sid: Dict[str, List[int]] = {}
+    for i, r in enumerate(records):
+        sid = source_id(r)
+        if sid.startswith("osm:") or sid.startswith("gmaps:"):
+            by_sid.setdefault(sid, []).append(i)
+    for sid, idxs in by_sid.items():
+        if len(idxs) < 2:
+            continue
+        ordered = sorted(idxs, key=lambda j: _priority(records[j], j, geom_of(j)))
+        for i in ordered[1:]:
+            pa, pb = _point(records[ordered[0]]), _point(records[i])
+            dist = _haversine_m(pa[0], pa[1], pb[0], pb[1]) if (pa and pb) else None
+            record_merge(ordered[0], i, "same_source_id", dist, keys[i])
+
     for key, idxs in groups.items():
+        idxs = [i for i in idxs if i not in merged_into]
         if len(idxs) < 2:
             continue
         reps: List[int] = []
@@ -329,34 +385,7 @@ def dedupe_records(
                 reps.append(i)
                 continue
             r_i, rule, dist = target
-            merged_into[i] = r_i
-            kept, gone = records[r_i], records[i]
-            row = {
-                "Kept Name": kept.get("name", ""),
-                "Kept Source": kept.get("source", ""),
-                "Kept Source ID": source_id(kept),
-                "Merged Name": gone.get("name", ""),
-                "Merged Source": gone.get("source", ""),
-                "Merged Source ID": source_id(gone),
-                "Merged Latitude": gone.get("latitude", ""),
-                "Merged Longitude": gone.get("longitude", ""),
-                "Distance (m)": round(dist, 1) if dist is not None else "",
-                "Rule": rule,
-                "Name Key": key,
-                "Merged At": now,
-            }
-            audit_rows.append(row)
-            kept.setdefault("merge_audit", []).append(row)
-            ids = [s for s in str(kept.get("merged_source_ids") or "").split("; ") if s]
-            sid = source_id(gone)
-            if sid and sid not in ids:
-                ids.append(sid)
-            kept["merged_source_ids"] = "; ".join(ids)
-            if str(gone.get("name", "")).strip() and gone.get("name", "").strip().lower() != str(kept.get("name", "")).strip().lower():
-                akas = [s for s in str(kept.get("also_known_as") or "").split("; ") if s]
-                if gone["name"].strip() not in akas:
-                    akas.append(gone["name"].strip())
-                kept["also_known_as"] = "; ".join(akas)
+            record_merge(r_i, i, rule, dist, key)
 
     kept_idx = [i for i in range(n) if i not in merged_into]
     kept_records = [records[i] for i in kept_idx]

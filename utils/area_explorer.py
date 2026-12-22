@@ -2145,7 +2145,8 @@ def _dedupe_area_dicts(records: List[Dict[str, Any]], city: str = "",
 
 def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
                         log: Callable[[str, str], None], max_enrich: int = 120,
-                        stop_check: Optional[Callable[[], bool]] = None) -> None:
+                        stop_check: Optional[Callable[[], bool]] = None,
+                        offline_only: bool = False) -> None:
     """
     Fills state membership, district, tehsil, postal code and hierarchy confidence for
     Google Maps rows (OSM rows get this inside the harvest).
@@ -2163,6 +2164,11 @@ def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
                     r["district"] = dname
                     r["district_source"] = dinfo.get("source_label", "OSM district boundary")
                     break
+
+    if offline_only:
+        # Phase 3 B5: network lookups run later in the background worker (utils.area_enrichment)
+        _set_gmaps_hierarchy_confidence(records)
+        return
 
     # Reverse lookups (cache first; Nominatim at 1 req/sec) for rows missing district / PIN / parent
     needs = [r for r in records
@@ -2200,6 +2206,10 @@ def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
         if (idx + 1) % 25 == 0:
             log(f"[HIERARCHY] {idx + 1}/{len(keys)} looked up...", "info")
 
+    _set_gmaps_hierarchy_confidence(records)
+
+
+def _set_gmaps_hierarchy_confidence(records: List[Dict[str, Any]]) -> None:
     for r in records:
         if r.get("state_code") and r.get("district"):
             r["hierarchy_confidence"] = "HIGH"
@@ -2219,8 +2229,12 @@ def _run_google_maps_discovery(
     strict_boundary: bool,
     log: Callable[[str, str], None],
     stop_check: Optional[Callable[[], bool]],
+    defer_lookups: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Runs GoogleMapsWebExplorer and returns normalized Area Explorer dictionaries."""
+    """
+    Runs GoogleMapsWebExplorer and returns normalized Area Explorer dictionaries.
+    With defer_lookups, network reverse lookups are left to the background worker.
+    """
     try:
         from utils.google_maps_explorer import GoogleMapsWebExplorer
     except Exception as exc:
@@ -2261,7 +2275,7 @@ def _run_google_maps_discovery(
         log(f"[GMAPS] Dropped {dropped_nocoord} without coordinates, {dropped_outside} outside boundary, "
             f"{dup_removed} duplicate pins.", "info")
     if not (stop_check and stop_check()):
-        _enrich_gmaps_dicts(normalized, sc_for_bounds, log, stop_check=stop_check)
+        _enrich_gmaps_dicts(normalized, sc_for_bounds, log, stop_check=stop_check, offline_only=defer_lookups)
     return normalized
 
 
@@ -2279,7 +2293,9 @@ def _merge_area_dicts(primary: List[Dict[str, Any]], secondary: List[Dict[str, A
 
 def _finalize_area_results(results: List[Dict[str, Any]], city: str,
                            log: Callable[[str, str], None],
-                           state_code: str = "") -> List[Dict[str, Any]]:
+                           state_code: str = "",
+                           background_enrichment: bool = False,
+                           include_pin_lookups: bool = False) -> List[Dict[str, Any]]:
     """
     Final pass for every search mode: evidence-based merging (audited), "Possible Duplicate"
     flags for near misses, then offline District / Parent Area resolution with provenance.
@@ -2302,6 +2318,16 @@ def _finalize_area_results(results: List[Dict[str, Any]], city: str,
         resolve_localities(kept, city, state_code_hint=state_code, log=log)
     except Exception as exc:  # never lose results because of the resolver
         log(f"⚠️ Locality resolution skipped: {exc}", "warn")
+    # Deterministic Unique IDs, Display Names for same-name places, lookup status
+    try:
+        from utils.area_identity import assign_identity
+        from utils.area_enrichment import mark_initial_status
+        assign_identity(kept, city)
+        pending = mark_initial_status(kept, background_enrichment, include_pin=include_pin_lookups)
+        if pending:
+            log(f"[ENRICH] {pending} row(s) queued for background Parent Area / District / PIN lookups.", "info")
+    except Exception as exc:
+        log(f"⚠️ Identity / status step skipped: {exc}", "warn")
     return kept
 
 
@@ -2317,10 +2343,16 @@ def fetch_areas(
     location_type: str = "City",
     stop_check: Optional[Callable[[], bool]] = None,
     resume: bool = True,
+    background_enrichment: bool = False,
+    include_pin_lookups: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Main entry point. Runs the search for the chosen mode, then a final evidence-based
-    duplicate pass (see _finalize_area_results). Same parameters as before.
+    duplicate pass and offline locality resolution (see _finalize_area_results).
+    background_enrichment=True (used by the app) skips blocking network lookups for Google
+    rows and marks rows that still need them PENDING for utils.area_enrichment; the default
+    keeps the previous blocking behaviour for other callers. include_pin_lookups=True also
+    queues rows whose only missing field is the PIN (opt-in).
     """
     def log(msg, level="info"):
         if log_callback:
@@ -2332,9 +2364,11 @@ def fetch_areas(
         city=city, area_type=area_type, limit=limit, log_callback=log_callback,
         source=source, headless=headless, state_code=state_code,
         strict_boundary=strict_boundary, location_type=location_type,
-        stop_check=stop_check, resume=resume,
+        stop_check=stop_check, resume=resume, background_enrichment=background_enrichment,
     )
-    return _finalize_area_results(results, city, log, state_code=state_code)
+    return _finalize_area_results(results, city, log, state_code=state_code,
+                                  background_enrichment=background_enrichment,
+                                  include_pin_lookups=include_pin_lookups)
 
 
 def _fetch_areas_core(
@@ -2349,6 +2383,7 @@ def _fetch_areas_core(
     location_type: str = "City",
     stop_check: Optional[Callable[[], bool]] = None,
     resume: bool = True,
+    background_enrichment: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Search dispatcher. Dispatches to:
@@ -2394,7 +2429,7 @@ def _fetch_areas_core(
             city=city, target_types=target_types, limit=limit,
             headless=headless, state_code=state_code,
             boundary=boundary, strict_boundary=strict_boundary,
-            log=log, stop_check=stop_check,
+            log=log, stop_check=stop_check, defer_lookups=background_enrichment,
         )
         if gmaps_results:
             log(f"✅ Discovered {len(gmaps_results)} areas via Google Maps for '{city}'.", "success")
@@ -2448,7 +2483,7 @@ def _fetch_areas_core(
                 city=city, target_types=target_types, limit=limit,
                 headless=headless, state_code=state_code,
                 boundary=None, strict_boundary=strict_boundary,
-                log=log, stop_check=stop_check,
+                log=log, stop_check=stop_check, defer_lookups=background_enrichment,
             )
         log(f"❌ Could not resolve boundary for '{city}'.", "error")
         return []
@@ -2471,7 +2506,7 @@ def _fetch_areas_core(
                 city=city, target_types=target_types, limit=limit,
                 headless=headless, state_code=effective_state_code,
                 boundary=boundary, strict_boundary=strict_boundary,
-                log=log, stop_check=stop_check,
+                log=log, stop_check=stop_check, defer_lookups=background_enrichment,
             )
             res_dicts = _merge_area_dicts(res_dicts, gmaps_extra, city)
         if limit:
@@ -2502,7 +2537,7 @@ def _fetch_areas_core(
                 city=city, target_types=target_types, limit=limit,
                 headless=headless, state_code=state_code,
                 boundary=boundary, strict_boundary=strict_boundary,
-                log=log, stop_check=stop_check,
+                log=log, stop_check=stop_check, defer_lookups=background_enrichment,
             )
         log(f"❌ Query failed ({fail_reason}) for '{city}'.", "error")
         return []
@@ -2724,13 +2759,16 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
         "Possible Duplicate": a.get("possible_duplicate", ""),
         "Parent Source": a.get("parent_source", ""),
         "Parent Confidence": a.get("parent_confidence", ""),
+        "Display Name": a.get("display_name") or a.get("name", ""),
+        "Unique ID": a.get("unique_id", ""),
+        "Enrichment Status": a.get("enrichment_status", ""),
     } for a in areas]
     from utils.export_security import sanitize_dataframe_for_export
     from utils.area_dedup import collect_audit
 
-    audit_cols = ["Kept Name", "Kept Source", "Kept Source ID", "Merged Name", "Merged Source",
-                  "Merged Source ID", "Merged Latitude", "Merged Longitude", "Distance (m)",
-                  "Rule", "Name Key", "Merged At"]
+    audit_cols = ["Kept Name", "Kept Source", "Kept Source ID", "Kept Unique ID", "Merged Name",
+                  "Merged Source", "Merged Source ID", "Merged Unique ID", "Merged Latitude",
+                  "Merged Longitude", "Distance (m)", "Rule", "Name Key", "Merged At"]
     audit_df = pd.DataFrame(collect_audit(areas), columns=audit_cols)
 
     # The data stays on the first sheet (same name as before); the audit trail is the second;
@@ -2778,6 +2816,18 @@ def _export_attribution_rows(areas: List[Dict[str, Any]]) -> List[Dict[str, str]
                  "Details": "HIGH = inside an OSM locality polygon; LOW = from the record's own source "
                             "data or the nearest OSM locality within 1 km (see Parent Source); "
                             "NOT_FOUND = no source available, left blank."})
+    statuses: Dict[str, int] = {}
+    for a in areas:
+        s = str(a.get("enrichment_status") or "")
+        if s:
+            statuses[s] = statuses.get(s, 0) + 1
+    if statuses:
+        rows.append({"Item": "Enrichment Status",
+                     "Details": "; ".join(f"{k}: {v}" for k, v in sorted(statuses.items()))
+                                + (" — background lookups were still running or stopped when this file was "
+                                   "exported; PENDING / STOPPED / FAILED rows may gain Parent Area, District "
+                                   "or PIN later." if any(k in statuses for k in ("PENDING", "STOPPED", "FAILED"))
+                                   else "")})
     rows.append({"Item": "Records by source", "Details": "; ".join(f"{k}: {v}" for k, v in sorted(sources.items()))})
     rows.append({"Item": "Exported at", "Details": time.strftime("%Y-%m-%d %H:%M:%S")})
     return rows

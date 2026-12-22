@@ -196,9 +196,11 @@ xl = pd.ExcelFile(xlsx)
 check("X1: sheets are data, Merge Audit, Sources & Licence (data first)",
       xl.sheet_names == ["Sheet1", "Merge Audit", "Sources & Licence"], str(xl.sheet_names))
 df = xl.parse(0)
-check("X2: Parent Source and Parent Confidence appended at the end",
-      list(df.columns)[-4:] == ["Also Known As", "Possible Duplicate", "Parent Source", "Parent Confidence"],
-      str(list(df.columns)[-4:]))
+_cols = list(df.columns)
+check("X2: Parent Source and Parent Confidence appended after the earlier new columns",
+      _cols.index("Source") < _cols.index("Also Known As") < _cols.index("Possible Duplicate")
+      < _cols.index("Parent Source") < _cols.index("Parent Confidence"),
+      str(_cols[-7:]))
 lic = xl.parse("Sources & Licence")
 text = " ".join(lic["Details"].astype(str))
 check("X3: export carries OpenStreetMap attribution and the boundary download date",

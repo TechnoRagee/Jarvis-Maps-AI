@@ -19,6 +19,7 @@ try:
 except Exception:
     pass
 
+import queue
 import threading
 import time
 from tkinter import filedialog
@@ -5402,8 +5403,12 @@ class JarvisApp:
           return
 
         try:
+            # Display names may change as background lookups fill Parent Area. Refresh them and
+            # export a snapshot; the background worker keeps running unaffected.
+            from utils.area_identity import assign_display_names
+            assign_display_names(self.area_results, getattr(self, "_area_last_city", ""))
             save_area_to_excel(
-                self.area_results,
+                list(self.area_results),
                 file_path
             )
             self.area_status.config(
@@ -5503,7 +5508,7 @@ class JarvisApp:
                 "end",
                 iid=str(i),
                 values=(
-                    area.get("name", ""),
+                    area.get("display_name") or area.get("name", ""),
                     area.get("parent_area", ""),
                     area.get("type", "Area"),
                     status_text,
@@ -5611,6 +5616,26 @@ class JarvisApp:
             command=self._area_stop
         )
         self.area_stop_btn.pack(side="right", padx=(8, 0))
+
+        # Phase 3 B5: background Parent Area / District / PIN lookups
+        self._area_enrich_worker = None
+        self._area_enrich_gen = 0
+        self._area_search_running = False
+        self._area_last_city = ""
+        self.area_resume_btn = tk.Button(
+            area_bar,
+            text="▶ Resume Lookups",
+            font=FONT_BTN,
+            bg=BG_INPUT,
+            fg=TEXT_GRAY,
+            relief="flat",
+            cursor="hand2",
+            padx=14,
+            pady=8,
+            state="disabled",
+            command=self._area_start_enrichment
+        )
+        self.area_resume_btn.pack(side="right", padx=(8, 0))
 
         self.area_search_btn = tk.Button(
             area_bar,
@@ -6145,6 +6170,32 @@ class JarvisApp:
         )
         self.lbl_area_headless_hint.pack(side="left")
 
+        # Phase 3: PIN lookups are opt-in (a missing PIN alone would query almost every row)
+        pin_row = tk.Frame(engine_card, bg=BG_CARD)
+        pin_row.pack(fill="x", pady=(6, 0))
+        self.area_pin_lookup_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            pin_row,
+            text="Also look up PIN codes",
+            variable=self.area_pin_lookup_var,
+            font=FONT_NORMAL,
+            bg=BG_CARD,
+            fg=TEXT_WHITE,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_WHITE,
+            command=lambda: self._area_refresh_resume_btn(),
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            pin_row,
+            text="Slower: adds an online lookup for rows missing only a PIN (max 500 per run; Resume continues)",
+            font=FONT_SMALL,
+            bg=BG_CARD,
+            fg=TEXT_GRAY,
+            wraplength=300,
+            justify="left",
+        ).pack(side="left")
+
         # =========================
         # RIGHT: Results Card
         # =========================
@@ -6235,7 +6286,7 @@ class JarvisApp:
         tree_scroll_y.config(command=self.area_tree.yview)
         tree_scroll_x.config(command=self.area_tree.xview)
 
-        self.area_tree.heading("name", text="Area Name")
+        self.area_tree.heading("name", text="Display Name")
         self.area_tree.heading("parent_area", text="Parent Area / Sub-Locality")
         self.area_tree.heading("type", text="Type")
         self.area_tree.heading("polygon_status", text="Polygon Status")
@@ -6400,6 +6451,10 @@ class JarvisApp:
         self.area_kml_btn.config(state="disabled")
         self.area_geojson_btn.config(state="disabled")
         self.area_send_bnd_btn.config(state="disabled")
+        self._area_cancel_enrichment()          # a new search replaces any running lookups
+        self.area_resume_btn.config(state="disabled", fg=TEXT_GRAY)
+        self._area_search_running = True
+        self._area_last_city = full_location
         self.area_stop_event.clear()
         self.area_stop_btn.config(state="normal", bg="#c0392b", fg="white")
 
@@ -6431,6 +6486,8 @@ class JarvisApp:
                 strict_boundary=strict_boundary,
                 location_type=location_type,
                 stop_check=self.area_stop_event.is_set,
+                background_enrichment=True,
+                include_pin_lookups=self._area_include_pin(),
             ) or []
 
             # Hand results to the UI thread; it sets self.area_results in _area_show_results
@@ -6456,6 +6513,7 @@ class JarvisApp:
             stopped = self.area_stop_event.is_set()
 
             def _finish():
+                self._area_search_running = False
                 self.area_progress.stop()
                 self.area_search_btn.config(state="normal")
                 self.area_stop_btn.config(state="disabled", bg=BG_INPUT, fg=TEXT_GRAY)
@@ -6467,14 +6525,146 @@ class JarvisApp:
                     self.area_status.config(
                         text=f"⏹ Search stopped — showing {len(results)} areas collected so far"
                     )
+                    self._area_refresh_resume_btn()   # lookups can be started with Resume
+                else:
+                    # Results are on screen; fill the remaining fields in the background
+                    self._area_start_enrichment()
 
             self.root.after(0, _finish)
 
     def _area_stop(self):
-        """Ask the running Area Explorer search to stop after its current step."""
-        self.area_stop_event.set()
+        """Stop the running search and/or the background lookups (completed rows are kept)."""
+        worker = self._area_enrich_worker
+        if self._area_search_running:
+            self.area_stop_event.set()
+            self.area_status.config(text="⏹ Stopping after the current step...")
+        if worker is not None and worker.is_alive():
+            worker.stop()
+            self.area_status.config(text="⏹ Stopping lookups after the current location...")
         self.area_stop_btn.config(state="disabled", bg=BG_INPUT, fg=TEXT_GRAY)
-        self.area_status.config(text="⏹ Stopping after the current step...")
+
+    # ── Phase 3 B5: background lookups ────────────────────────────────────────
+    def _area_cancel_enrichment(self):
+        """Stops any running worker and ignores its remaining callbacks."""
+        self._area_enrich_gen += 1
+        worker = self._area_enrich_worker
+        if worker is not None and worker.is_alive():
+            worker.stop()
+        self._area_enrich_worker = None
+
+    def _area_include_pin(self):
+        var = getattr(self, "area_pin_lookup_var", None)
+        try:
+            return bool(var.get()) if var is not None else False
+        except Exception:
+            return False
+
+    def _area_refresh_resume_btn(self):
+        from utils.area_enrichment import pending_count
+        busy = self._area_enrich_worker is not None and self._area_enrich_worker.is_alive()
+        n = 0 if busy or self._area_search_running else pending_count(self.area_results or [], self._area_include_pin())
+        if n:
+            self.area_resume_btn.config(state="normal", fg="white", bg="#16a085",
+                                        text=f"▶ Resume Lookups ({n})")
+        else:
+            self.area_resume_btn.config(state="disabled", fg=TEXT_GRAY, bg=BG_INPUT, text="▶ Resume Lookups")
+
+    def _area_start_enrichment(self):
+        """Starts (or resumes) background lookups for rows still missing Parent Area / District / PIN."""
+        from utils.area_enrichment import EnrichmentWorker, pending_count
+        if self._area_search_running or not self.area_results:
+            return
+        if self._area_enrich_worker is not None and self._area_enrich_worker.is_alive():
+            return
+        include_pin = self._area_include_pin()
+        if not pending_count(self.area_results, include_pin):
+            self._area_refresh_resume_btn()
+            return
+        self._area_enrich_gen += 1
+        gen = self._area_enrich_gen
+        # The worker never calls Tk: it only puts messages on this thread-safe queue, which
+        # the UI thread drains with its own timer (_area_poll_enrichment).
+        q = queue.Queue()
+        self._area_enrich_queue = q
+
+        def on_updates(updates):
+            q.put((gen, "updates", updates))
+
+        def on_progress(done, total):
+            q.put((gen, "progress", (done, total)))
+
+        def on_done(summary):
+            q.put((gen, "done", summary))
+
+        worker = EnrichmentWorker(self.area_results, on_updates, on_progress, on_done, include_pin=include_pin)
+        self._area_enrich_worker = worker
+        self.area_resume_btn.config(state="disabled", fg=TEXT_GRAY, bg=BG_INPUT, text="▶ Resume Lookups")
+        self.area_stop_btn.config(state="normal", bg="#c0392b", fg="white")
+        self.area_status.config(
+            text=f"🔄 Looking up Parent Area / District / PIN for {worker.total_rows} row(s) in the background "
+                 f"— results and export are available now; Stop to cancel"
+        )
+        worker.start()
+        self.root.after(150, lambda: self._area_poll_enrichment(q))
+
+    def _area_poll_enrichment(self, q):
+        """UI thread: drain worker messages; keeps polling until the worker reports done."""
+        finished = False
+        try:
+            while True:
+                gen, kind, payload = q.get_nowait()
+                if kind == "updates":
+                    self._area_on_enrich_updates(gen, payload)
+                elif kind == "progress":
+                    self._area_on_enrich_progress(gen, *payload)
+                elif kind == "done":
+                    self._area_on_enrich_done(gen, payload)
+                    finished = True
+        except queue.Empty:
+            pass
+        if not finished and getattr(self, "_area_enrich_queue", None) is q:
+            self.root.after(150, lambda: self._area_poll_enrichment(q))
+
+    def _area_on_enrich_updates(self, gen, updates):
+        """UI thread: apply a batch of worker updates and refresh the affected rows."""
+        if gen != self._area_enrich_gen:
+            return
+        from utils.area_enrichment import apply_updates
+        changed = set(apply_updates(self.area_results, updates))
+        if not changed:
+            return
+        for i, area in enumerate(self.area_results, start=1):
+            if area.get("unique_id") in changed and self.area_tree.exists(str(i)):
+                vals = list(self.area_tree.item(str(i), "values"))
+                if len(vals) >= 2:
+                    vals[1] = area.get("parent_area", "")
+                    self.area_tree.item(str(i), values=vals)
+
+    def _area_on_enrich_progress(self, gen, done, total):
+        if gen != self._area_enrich_gen:
+            return
+        worker = self._area_enrich_worker
+        if worker is not None and worker.stopping:
+            return
+        self.area_status.config(text=f"🔄 Background lookups: {done}/{total} rows — export available; Stop to cancel")
+
+    def _area_on_enrich_done(self, gen, summary):
+        if gen != self._area_enrich_gen:
+            return
+        from utils.area_identity import assign_display_names
+        self._area_enrich_worker = None
+        assign_display_names(self.area_results, self._area_last_city)   # parents may have changed
+        self._area_apply_filter()
+        self.area_stop_btn.config(state="disabled", bg=BG_INPUT, fg=TEXT_GRAY)
+        msg = (f"{summary.get('COMPLETE', 0)} completed, {summary.get('cache_hits', 0)} from cache, "
+               f"{summary.get('network_calls', 0)} online lookups")
+        extra = []
+        for key, label in (("STOPPED", "stopped"), ("FAILED", "failed"), ("SKIPPED_LIMIT", "over the limit")):
+            if summary.get(key):
+                extra.append(f"{summary[key]} {label}")
+        prefix = "⏹ Lookups stopped" if summary.get("stopped") else "✅ Lookups finished"
+        self.area_status.config(text=f"{prefix}: {msg}" + (f"; {', '.join(extra)} — use Resume Lookups" if extra else ""))
+        self._area_refresh_resume_btn()
 
     def _area_show_results(self, results, city, area_types):
         """Display Area Explorer results in the Treeview."""
@@ -6508,7 +6698,7 @@ class JarvisApp:
                 "end",
                 iid=str(i),
                 values=(
-                    area.get("name", ""),
+                    area.get("display_name") or area.get("name", ""),
                     area.get("parent_area", city),
                     area.get("type") or area.get("display_type", "Area"),
                     status_text,

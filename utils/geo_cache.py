@@ -16,6 +16,7 @@ Separate SQLite cache for geocoding lookups (Phase 2, B3).
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -80,18 +81,25 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def cell_key(lat: float, lon: float, precision: int = 3) -> str:
-    """Grid cell for a coordinate (3 decimals ~ 110 m)."""
+def cell_key(lat: float, lon: float, precision: int = 3, step: Optional[float] = None) -> str:
+    """
+    Grid cell for a coordinate. Default: rounded to 3 decimals (~110 m).
+    With step (degrees, e.g. 0.003 ~ 330 m) the cell is a fixed grid square, so every
+    point inside it maps to the same key (used for grouped lookups, Phase 3 B4).
+    """
+    if step:
+        return f"s{step:g}:{math.floor(float(lat) / step)}:{math.floor(float(lon) / step)}"
     return f"{round(float(lat), precision):.{precision}f},{round(float(lon), precision):.{precision}f}"
 
 
 def get_reverse(lat: float, lon: float, provider: str = "nominatim", zoom: int = 14,
-                precision: int = 3, max_age_days: float = CACHE_TTL_DAYS) -> Optional[Dict[str, Any]]:
+                precision: int = 3, max_age_days: float = CACHE_TTL_DAYS,
+                step: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Cached raw reverse-geocode response for the cell, or None if missing / expired / unreadable."""
     try:
         row = _connect().execute(
             "SELECT response_json, fetched_at FROM reverse_geocode WHERE cell_key=? AND provider=? AND zoom=?",
-            (cell_key(lat, lon, precision), provider, zoom),
+            (cell_key(lat, lon, precision, step), provider, zoom),
         ).fetchone()
     except sqlite3.Error:
         return None
@@ -107,15 +115,18 @@ def get_reverse(lat: float, lon: float, provider: str = "nominatim", zoom: int =
 
 
 def put_reverse(lat: float, lon: float, response: Dict[str, Any], provider: str = "nominatim",
-                zoom: int = 14, precision: int = 3) -> bool:
-    """Stores a provider's raw response. Returns False if the cache could not be written."""
+                zoom: int = 14, precision: int = 3, step: Optional[float] = None) -> bool:
+    """
+    Stores a provider's raw response. lat/lon are the coordinates actually queried.
+    Returns False if the cache could not be written.
+    """
     try:
         conn = _connect()
         with conn:
             conn.execute(
                 "INSERT OR REPLACE INTO reverse_geocode (cell_key, provider, zoom, lat, lon, response_json, fetched_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (cell_key(lat, lon, precision), provider, zoom, float(lat), float(lon),
+                (cell_key(lat, lon, precision, step), provider, zoom, float(lat), float(lon),
                  json.dumps(response, ensure_ascii=False), time.time()),
             )
         return True
