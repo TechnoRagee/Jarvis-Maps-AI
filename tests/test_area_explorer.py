@@ -3,8 +3,11 @@ test_area_explorer.py
 ---------------------
 Tests for all requirements in test.txt (Tests 1-10)
 """
+import os
 import sys
 import math
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -196,6 +199,59 @@ r_poly = AreaRecord(name="Rohini", latitude=28.71, longitude=77.11, polygon_stat
 r_point = AreaRecord(name="Point Locality", latitude=28.70, longitude=77.10, polygon_status="NOT_FOUND", polygon_match_confidence="NONE")
 check("Test 14a: Polygon FOUND has confidence HIGH", r_poly.polygon_match_confidence == "HIGH")
 check("Test 14b: Polygon NOT_FOUND has confidence NONE", r_point.polygon_match_confidence == "NONE")
+check("Test 14c: to_dict includes 'type' matching display_type",
+      r_poly.to_dict().get("type") == r_poly.display_type)
+
+# ── Test 15: Locality Filter Synonyms, Checkpoint Reload & Google Maps Schema ─
+from utils.area_explorer import (
+    _matches_target_types,
+    AREA_TYPE_KEY_MAP,
+    init_area_harvest_db,
+    save_area_records_batch,
+    load_saved_area_records_for_tiles,
+    _normalize_gmaps_result,
+    _merge_area_dicts,
+)
+import tempfile, os
+
+check("Test 15a: Locality filter matches suburb/neighbourhood/colony",
+      _matches_target_types("suburb", {"locality"})
+      and _matches_target_types("neighbourhood", {"locality"})
+      and _matches_target_types("colony", {"locality"})
+      and not _matches_target_types("industrial_area", {"locality"}))
+
+check("Test 15b: UI dropdown labels map in AREA_TYPE_KEY_MAP",
+      AREA_TYPE_KEY_MAP.get("commercial_/_market") == "market_mandi"
+      and AREA_TYPE_KEY_MAP.get("zone_/_circle") == "zone_circle"
+      and AREA_TYPE_KEY_MAP.get("hamlet_/_basti") == "basti_mohalla"
+      and AREA_TYPE_KEY_MAP.get("pincode_area") == "pincode_zone")
+
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as _tmp:
+    _db = init_area_harvest_db(os.path.join(_tmp, "area_test.db"))
+    save_area_records_batch(_db, [
+        AreaRecord(osm_id="node/901", name="Saket", settlement_type="suburb", display_type="Suburb",
+                   latitude=28.524, longitude=77.206, tile_id="T0", source="OpenStreetMap"),
+        AreaRecord(osm_id="node/902", name="Okhla Industrial", settlement_type="industrial_area", display_type="Industrial Area",
+                   latitude=28.535, longitude=77.275, tile_id="T0", source="OpenStreetMap"),
+    ])
+    reloaded = load_saved_area_records_for_tiles(_db, {"T0"}, {"locality"})
+    _db.close()
+    check("Test 15c: Completed checkpoint tiles reload saved Locality records",
+          len(reloaded) == 1 and reloaded[0].name == "Saket",
+          f"got={[r.name for r in reloaded]}")
+
+g_norm = _normalize_gmaps_result({
+    "name": "Malviya Nagar",
+    "parent_area": "South Delhi",
+    "type": "Locality",
+    "latitude": 28.529,
+    "longitude": 77.211,
+    "google_maps_url": "https://www.google.com/maps/place/Malviya+Nagar",
+}, fallback_city="Delhi", state_code="DL")
+merged = _merge_area_dicts([g_norm], [dict(g_norm), {**g_norm, "name": "Hauz Khas", "latitude": 28.549, "longitude": 77.206}])
+check("Test 15d: Google Maps normalization & dedup merge",
+      g_norm["source"] == "Google Maps" and g_norm["type"] == "Locality" and len(merged) == 2,
+      f"merged={len(merged)}")
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 print()

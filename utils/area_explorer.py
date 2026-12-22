@@ -370,12 +370,35 @@ AREA_TYPE_KEY_MAP = {
     "block": "block", "phase": "phase", "society": "society",
     "township": "township", "village": "village", "ward": "ward",
     "industrial_area": "industrial_area", "industrial": "industrial_area",
-    "commercial_market": "market_mandi", "commercial": "market_mandi", "market": "market_mandi",
-    "tehsil_taluk": "tehsil_taluk", "taluk": "tehsil_taluk", "tehsil": "tehsil_taluk",
-    "zone_circle": "zone_circle", "zone": "zone_circle", "town": "town",
-    "hamlet_basti": "basti_mohalla", "basti": "basti_mohalla",
-    "institutional": "institutional", "pincode_zone": "pincode_zone", "pincode": "pincode_zone",
+    "commercial_/_market": "market_mandi", "commercial_market": "market_mandi",
+    "commercial": "market_mandi", "market": "market_mandi",
+    "tehsil_/_taluk": "tehsil_taluk", "tehsil_taluk": "tehsil_taluk",
+    "taluk": "tehsil_taluk", "tehsil": "tehsil_taluk",
+    "zone_/_circle": "zone_circle", "zone_circle": "zone_circle", "zone": "zone_circle",
+    "town": "town",
+    "hamlet_/_basti": "basti_mohalla", "hamlet_basti": "basti_mohalla", "basti": "basti_mohalla",
+    "institutional_area": "institutional", "institutional": "institutional",
+    "pincode_area": "pincode_zone", "pincode_zone": "pincode_zone", "pincode": "pincode_zone",
 }
+
+_LOCALITY_SYNONYMS = frozenset({
+    "locality", "suburb", "neighbourhood", "quarter", "colony",
+    "nagar", "vihar", "enclave", "kunj_puri", "bagh_park",
+    "basti_mohalla", "sector", "block", "pocket", "phase", "town",
+})
+
+
+def _matches_target_types(settle_key: str, target_types: Optional[Set[str]]) -> bool:
+    """Returns True when a classified settlement_type matches the selected UI filters."""
+    if not target_types:
+        return True
+    if settle_key in target_types or settle_key == "named_area":
+        return True
+    if "locality" in target_types and settle_key in _LOCALITY_SYNONYMS:
+        return True
+    if "nagar" in target_types and settle_key in ("vihar", "enclave", "kunj_puri", "bagh_park"):
+        return True
+    return False
 
 
 # ─────────────────────────────────────────────────────────────
@@ -420,6 +443,7 @@ class AreaRecord:
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
+        d["type"] = self.display_type
         d["vernacular_names"] = json.dumps(self.vernacular_names, ensure_ascii=False)
         return d
 
@@ -666,6 +690,93 @@ def save_area_records_batch(conn: sqlite3.Connection, records: List[AreaRecord])
             )
     except Exception as e:
         _safe_print(f"Warning: Failed to insert area records batch: {e}")
+
+
+def load_saved_area_records_for_tiles(
+    conn: sqlite3.Connection,
+    tile_ids: Set[str],
+    target_types: Optional[Set[str]] = None,
+) -> List[AreaRecord]:
+    """Loads previously persisted AreaRecord rows for already-completed checkpoint tiles."""
+    if not tile_ids:
+        return []
+    records: List[AreaRecord] = []
+    tile_list = list(tile_ids)
+    try:
+        # Query in chunks to stay well below SQLite's parameter limit
+        for idx in range(0, len(tile_list), 200):  # each chunk is bound twice below
+            chunk = tile_list[idx:idx + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT osm_id, name, name_en, name_native, vernacular_json,
+                       settlement_type, display_type, parent_area, country, state, state_code,
+                       district, subdistrict, tehsil, city, town, village, postal_code,
+                       latitude, longitude, discovery_status, polygon_status,
+                       polygon_match_confidence, geometry_type, polygon_points, geojson,
+                       tile_id, source, maps_url, state_membership, hierarchy_confidence
+                FROM area_explorer_results
+                WHERE osm_id IN (SELECT osm_id FROM area_tile_records WHERE tile_id IN ({placeholders}))
+                   OR tile_id IN ({placeholders})
+                """,
+                chunk + chunk,
+            ).fetchall()
+            for r in rows:
+                settle_key = r[5] or "named_area"
+                if not _matches_target_types(settle_key, target_types):
+                    continue
+                vernacular = {}
+                if r[4]:
+                    try:
+                        vernacular = json.loads(r[4])
+                    except Exception:
+                        vernacular = {}
+                geom_obj = None
+                if r[25]:
+                    try:
+                        geom_obj = json.loads(r[25])
+                    except Exception:
+                        geom_obj = None
+                osm_full = r[0] or ""
+                osm_type = osm_full.split("/", 1)[0] if "/" in osm_full else "node"
+                records.append(AreaRecord(
+                    osm_id=osm_full or None,
+                    osm_type=osm_type,
+                    name=r[1] or "",
+                    name_en=r[2] or "",
+                    name_native=r[3] or "",
+                    vernacular_names=vernacular if isinstance(vernacular, dict) else {},
+                    settlement_type=settle_key,
+                    display_type=r[6] or "Named Area",
+                    parent_area=r[7] or "",
+                    country=r[8] or "India",
+                    state=r[9] or "",
+                    state_code=r[10] or "",
+                    district=r[11] or "",
+                    subdistrict=r[12] or "",
+                    tehsil=r[13] or "",
+                    city=r[14] or "",
+                    town=r[15] or "",
+                    village=r[16] or "",
+                    postal_code=r[17] or "",
+                    latitude=float(r[18] or 0.0),
+                    longitude=float(r[19] or 0.0),
+                    discovery_status=r[20] or "FOUND",
+                    polygon_status=r[21] or "NOT_FOUND",
+                    polygon_match_confidence=r[22] or "",
+                    geometry_type=r[23] or "Point",
+                    polygon_points=int(r[24] or 0),
+                    geometry=geom_obj,
+                    geojson=r[25] or "",
+                    tile_id=r[26] or "",
+                    source=r[27] or "OpenStreetMap",
+                    maps_url=r[28] or "",
+                    state_membership=r[29] or "UNVERIFIED",
+                    hierarchy_confidence=r[30] or "LOW",
+                ))
+    except Exception as e:
+        _safe_print(f"Warning: Failed to load saved area records: {e}")
+    return records
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1453,6 +1564,26 @@ def harvest_region_exhaustive(
     seen_osm_ids: Set[str] = set()
     seen_geo_keys: Set[Tuple[str, int, int]] = set()
 
+    if resume and existing_checkpoints:
+        completed_tile_ids = {
+            tid for tid, info in existing_checkpoints.items()
+            if info.get("status") == "COMPLETED"
+        }
+        if completed_tile_ids:
+            saved_recs = load_saved_area_records_for_tiles(conn, completed_tile_ids, target_types)
+            for rec in saved_recs:
+                if rec.osm_id and rec.osm_id in seen_osm_ids:
+                    continue
+                gk = (rec.name.lower(), int(rec.latitude * 1000), int(rec.longitude * 1000))
+                if gk in seen_geo_keys:
+                    continue
+                if rec.osm_id:
+                    seen_osm_ids.add(rec.osm_id)
+                seen_geo_keys.add(gk)
+                discovered_records.append(rec)
+            if discovered_records:
+                log(f"[CHECKPOINT] Loaded {len(discovered_records)} previously saved areas from completed tiles.", "info")
+
     log(f"[STATE] {region_name} | Tiles queued: {len(tile_queue)} | Existing checkpoints: {len(existing_checkpoints)}", "info")
 
     while tile_queue:
@@ -1544,7 +1675,7 @@ def harvest_region_exhaustive(
 
             # Stage-B: classify (Req 4)
             settle_key, settle_disp = classify_settlement(name, tags)
-            if target_types and settle_key not in target_types and "named_area" not in target_types:
+            if not _matches_target_types(settle_key, target_types):
                 continue
 
             el_type = el.get("type", "node")
@@ -1832,6 +1963,250 @@ def resolve_polygons_stage2(areas: List[Dict[str, Any]],
 #  PRIMARY PUBLIC INTERFACE (Req 14 — backward compatible)
 # ─────────────────────────────────────────────────────────────
 
+def _display_city(city: str) -> str:
+    """'delhi, DL' -> 'Delhi' (drops a trailing 2-letter state code, tidies case)."""
+    parts = [p.strip() for p in str(city or "").split(",") if p.strip()]
+    if len(parts) > 1 and re.fullmatch(r"[A-Za-z]{2}", parts[-1]):
+        parts = parts[:-1]
+    if not parts:
+        return ""
+    first = parts[0]
+    return first.title() if first.islower() or first.isupper() else first
+
+
+def _normalize_area_name(name: str, city: str = "") -> str:
+    """Lower-cased comparison key: collapses spaces/punctuation, drops a trailing city name."""
+    n = re.sub(r"[^\w\s]", " ", str(name or "").lower())
+    n = re.sub(r"\s+", " ", n).strip()
+    city_l = _display_city(city).lower()
+    for suffix in sorted({city_l, "new delhi", "delhi"} - {""}, key=len, reverse=True):
+        if n.endswith(" " + suffix):
+            n = n[: -len(suffix) - 1].strip()
+    n = re.sub(r"\bappartments?\b", "apartments", n)
+    n = re.sub(r"\bapartment\b", "apartments", n)
+    return n
+
+
+def _normalize_gmaps_result(item: Dict[str, Any], fallback_city: str, state_code: str = "") -> Dict[str, Any]:
+    """Converts a GoogleMapsWebExplorer item into the standard Area Explorer dictionary schema."""
+    lat = item.get("latitude")
+    lon = item.get("longitude")
+    lat_f = round(float(lat), 7) if lat is not None else 0.0
+    lon_f = round(float(lon), 7) if lon is not None else 0.0
+    disp_type = str(item.get("type") or "Locality")
+    maps_url = item.get("google_maps_url") or (
+        f"https://www.google.com/maps/search/?api=1&query={lat_f},{lon_f}" if (lat_f or lon_f) else ""
+    )
+    norm_sc, norm_sn = normalize_state_code(state_code)
+    city_disp = _display_city(fallback_city) or fallback_city
+    return {
+        "osm_id": None,
+        "osm_type": "google_maps",
+        "name": item.get("name", ""),
+        "name_en": item.get("name", ""),
+        "name_native": "",
+        "vernacular_names": "{}",
+        "settlement_type": disp_type.lower().replace(" ", "_"),
+        "display_type": disp_type,
+        "type": disp_type,
+        "parent_area": item.get("parent_area") or city_disp,
+        "country": "India",
+        "state": norm_sn or state_code,
+        "state_code": norm_sc or state_code,
+        "district": "",
+        "subdistrict": "",
+        "tehsil": "",
+        "city": city_disp,
+        "town": "",
+        "village": "",
+        "postal_code": "",
+        "latitude": lat_f,
+        "longitude": lon_f,
+        "discovery_status": "FOUND",
+        "polygon_status": "NOT_FOUND",
+        "polygon_match_confidence": "",
+        "geometry_type": "Point",
+        "polygon_points": 0,
+        "geometry": None,
+        "geojson": "",
+        "tile_id": "",
+        "source": "Google Maps",
+        "maps_url": maps_url,
+        "google_maps_url": maps_url,
+        "state_membership": "UNVERIFIED",
+        "hierarchy_confidence": "MEDIUM" if (norm_sc or state_code) else "LOW",
+    }
+
+
+def _dedupe_area_dicts(records: List[Dict[str, Any]], city: str = "",
+                       radius_m: float = 600.0) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Removes repeat pins of the same place: same normalized name within `radius_m`.
+    Catches "Paschim Vihar" vs "Paschim vihar" and three pins of one industrial area,
+    while keeping genuinely different places that share a name (e.g. two "Defence Enclave").
+    Earlier records win, so pass OSM results first.
+    """
+    kept: List[Dict[str, Any]] = []
+    by_name: Dict[str, List[Dict[str, Any]]] = {}
+    removed = 0
+    for r in records:
+        key = _normalize_area_name(r.get("name", ""), city)
+        lat = float(r.get("latitude") or 0.0)
+        lon = float(r.get("longitude") or 0.0)
+        dup = False
+        for other in by_name.get(key, []):
+            olat = float(other.get("latitude") or 0.0)
+            olon = float(other.get("longitude") or 0.0)
+            if not (lat and lon and olat and olon) or haversine_m(lat, lon, olat, olon) <= radius_m:
+                dup = True
+                break
+        if dup:
+            removed += 1
+            continue
+        by_name.setdefault(key, []).append(r)
+        kept.append(r)
+    return kept, removed
+
+
+def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
+                        log: Callable[[str, str], None], max_enrich: int = 120,
+                        stop_check: Optional[Callable[[], bool]] = None) -> None:
+    """
+    Fills state membership, district, tehsil, postal code and hierarchy confidence for
+    Google Maps rows (OSM rows get this inside the harvest).
+    """
+    if not records:
+        return
+    state_boundary = load_state_boundary(state_code, log=log) if state_code else None
+    for r in records:
+        if state_boundary and r.get("latitude") and r.get("longitude"):
+            r["state_membership"] = verify_object_state(r["latitude"], r["longitude"], state_code, state_boundary)
+        if not r.get("district") and r.get("state_code") and r.get("latitude"):
+            for dname, dinfo in load_state_districts(r["state_code"]).items():
+                poly = dinfo.get("polygon_geom")
+                if poly and is_point_inside_boundary(r["latitude"], r["longitude"], poly):
+                    r["district"] = dname
+                    break
+
+    # Nominatim reverse lookups (1 req/sec policy) for rows still missing district / PIN
+    needs = [r for r in records if (not r.get("district") or not r.get("postal_code")) and r.get("latitude")]
+    groups: Dict[Tuple[float, float], List[Dict[str, Any]]] = {}
+    for r in needs:
+        groups.setdefault((round(r["latitude"], 3), round(r["longitude"], 3)), []).append(r)
+    keys = list(groups.keys())[:max_enrich]
+    if keys:
+        log(f"[HIERARCHY] Looking up district / PIN for {len(keys)} Google Maps locations...", "info")
+    for idx, k in enumerate(keys):
+        if stop_check and stop_check():
+            break
+        first = groups[k][0]
+        addr = _nominatim_reverse_single(first["latitude"], first["longitude"])
+        time.sleep(1.05)
+        for r in groups[k]:
+            if not r.get("district") and addr.get("district"):
+                r["district"] = addr["district"]
+            if not r.get("tehsil") and addr.get("tehsil"):
+                r["tehsil"] = addr["tehsil"]
+            if not r.get("subdistrict") and addr.get("subdistrict"):
+                r["subdistrict"] = addr["subdistrict"]
+            if not r.get("postal_code") and addr.get("postcode"):
+                r["postal_code"] = addr["postcode"]
+            # Replace the city-name placeholder parent with the real suburb when we have one
+            sub = (addr.get("suburb") or "").strip()
+            nm = str(r.get("name", "")).strip().lower()
+            if sub and r.get("parent_area") == r.get("city") and sub.lower() not in nm and nm not in sub.lower():
+                r["parent_area"] = sub
+        if (idx + 1) % 25 == 0:
+            log(f"[HIERARCHY] {idx + 1}/{len(keys)} looked up...", "info")
+
+    for r in records:
+        if r.get("state_code") and r.get("district"):
+            r["hierarchy_confidence"] = "HIGH"
+        elif r.get("state_code"):
+            r["hierarchy_confidence"] = "MEDIUM"
+        else:
+            r["hierarchy_confidence"] = "LOW"
+
+
+def _run_google_maps_discovery(
+    city: str,
+    target_types: Set[str],
+    limit: Optional[int],
+    headless: bool,
+    state_code: str,
+    boundary: Optional[Dict[str, Any]],
+    strict_boundary: bool,
+    log: Callable[[str, str], None],
+    stop_check: Optional[Callable[[], bool]],
+) -> List[Dict[str, Any]]:
+    """Runs GoogleMapsWebExplorer and returns normalized Area Explorer dictionaries."""
+    try:
+        from utils.google_maps_explorer import GoogleMapsWebExplorer
+    except Exception as exc:
+        log(f"⚠️ Google Maps explorer unavailable: {exc}", "warn")
+        return []
+
+    explorer = GoogleMapsWebExplorer(headless=headless, log_callback=log)
+    gmap_types = list(target_types) if target_types else ["all"]
+    raw_items = explorer.explore(
+        city=city,
+        area_types=gmap_types,
+        limit=limit or 3500,
+        stop_check=stop_check,
+    )
+    normalized: List[Dict[str, Any]] = []
+    poly_geom = (boundary or {}).get("polygon_geom") if strict_boundary else None
+    # Without a city polygon, still confine to the state boundary when we know the state
+    sc_for_bounds = state_code or (boundary or {}).get("state_code", "")
+    state_geom = None
+    if strict_boundary and not poly_geom and sc_for_bounds:
+        sb = load_state_boundary(sc_for_bounds, log=log)
+        state_geom = (sb or {}).get("polygon_geom")
+    dropped_nocoord = dropped_outside = 0
+    for item in raw_items or []:
+        rec = _normalize_gmaps_result(item, city, state_code=sc_for_bounds)
+        # A row without a real pin can't be mapped, validated or confined: drop it
+        if not rec["latitude"] or not rec["longitude"]:
+            dropped_nocoord += 1
+            continue
+        geom = poly_geom or state_geom
+        if geom and not is_point_inside_boundary(rec["latitude"], rec["longitude"], geom):
+            dropped_outside += 1
+            continue
+        normalized.append(rec)
+
+    normalized, dup_removed = _dedupe_area_dicts(normalized, city)
+    if dropped_nocoord or dropped_outside or dup_removed:
+        log(f"[GMAPS] Dropped {dropped_nocoord} without coordinates, {dropped_outside} outside boundary, "
+            f"{dup_removed} duplicate pins.", "info")
+    if not (stop_check and stop_check()):
+        _enrich_gmaps_dicts(normalized, sc_for_bounds, log, stop_check=stop_check)
+    return normalized
+
+
+def _merge_area_dicts(primary: List[Dict[str, Any]], secondary: List[Dict[str, Any]],
+                      city: str = "") -> List[Dict[str, Any]]:
+    """
+    Merges OSM (primary) with Google Maps (secondary) results. A Google row is dropped when an
+    OSM row with the same normalized name lies within ~600 m, so OSM data always wins.
+    """
+    merged = list(primary)
+    by_name: Dict[str, List[Tuple[float, float]]] = {}
+    for r in primary:
+        by_name.setdefault(_normalize_area_name(r.get("name", ""), city), []).append(
+            (float(r.get("latitude") or 0.0), float(r.get("longitude") or 0.0)))
+    for r in secondary:
+        key = _normalize_area_name(r.get("name", ""), city)
+        lat = float(r.get("latitude") or 0.0)
+        lon = float(r.get("longitude") or 0.0)
+        if any((not (lat and lon and plat and plon)) or haversine_m(lat, lon, plat, plon) <= 600.0
+               for plat, plon in by_name.get(key, [])):
+            continue
+        by_name.setdefault(key, []).append((lat, lon))
+        merged.append(r)
+    return merged
+
+
 def fetch_areas(
     city: str,
     area_type: Any = "all",
@@ -1847,9 +2222,10 @@ def fetch_areas(
 ) -> List[Dict[str, Any]]:
     """
     Main entry point. Dispatches to:
+    - Google Maps explorer when source == "google_maps"
     - Nationwide mode (India / Bharat / All India)
     - State mode (any state name or code)
-    - City / locality mode (single city with boundary)
+    - City / locality mode (single city with boundary), supplementing via Google Maps in "hybrid" mode
     Preserves all existing GUI parameters. (Req 14)
     """
     def log(msg, level="info"):
@@ -1869,6 +2245,7 @@ def fetch_areas(
         target_types.add(AREA_TYPE_KEY_MAP.get(cleaned, cleaned))
     is_all_types = not target_types
 
+    source_mode = str(source or "hybrid").strip().lower()
     city_clean = city.strip().lower()
     is_pincode = (str(location_type or "").strip().lower() == "pincode"
                   or re.fullmatch(r"\d{6}", city_clean) is not None)
@@ -1878,6 +2255,20 @@ def fetch_areas(
             return fetch_pincode_boundary(city.strip(), state_code=state_code, log_callback=log)
         return fetch_city_boundary(city, state_code=state_code, log_callback=log)
 
+    # Google Maps-only mode
+    if source_mode == "google_maps":
+        boundary = None
+        if city_clean not in ("india", "whole india", "all india", "bharat"):
+            boundary = _resolve_boundary()
+        gmaps_results = _run_google_maps_discovery(
+            city=city, target_types=target_types, limit=limit,
+            headless=headless, state_code=state_code,
+            boundary=boundary, strict_boundary=strict_boundary,
+            log=log, stop_check=stop_check,
+        )
+        if gmaps_results:
+            log(f"✅ Discovered {len(gmaps_results)} areas via Google Maps for '{city}'.", "success")
+        return gmaps_results
 
     # Nationwide mode (Req 15)
     if city_clean in ("india", "whole india", "all india", "bharat"):
@@ -1920,6 +2311,15 @@ def fetch_areas(
     # City / locality / pincode mode
     boundary = _resolve_boundary()
     if not boundary.get("bbox"):
+        if source_mode == "hybrid":
+            log(f"⚠️ OSM boundary unavailable for '{city}'. Falling back to Google Maps discovery...", "warn")
+            # No city polygon: _run_google_maps_discovery still confines to the state when known
+            return _run_google_maps_discovery(
+                city=city, target_types=target_types, limit=limit,
+                headless=headless, state_code=state_code,
+                boundary=None, strict_boundary=strict_boundary,
+                log=log, stop_check=stop_check,
+            )
         log(f"❌ Could not resolve boundary for '{city}'.", "error")
         return []
 
@@ -1935,6 +2335,15 @@ def fetch_areas(
         res_dicts = [r.to_dict() for r in records]
         if strict_boundary and boundary.get("polygon_geom"):
             res_dicts = [r for r in res_dicts if is_point_inside_boundary(r["latitude"], r["longitude"], boundary["polygon_geom"])]
+        if source_mode == "hybrid" and len(res_dicts) < 25 and not (stop_check and stop_check()):
+            log(f"🌐 Supplementing sparse OSM results ({len(res_dicts)}) via Google Maps...", "info")
+            gmaps_extra = _run_google_maps_discovery(
+                city=city, target_types=target_types, limit=limit,
+                headless=headless, state_code=effective_state_code,
+                boundary=boundary, strict_boundary=strict_boundary,
+                log=log, stop_check=stop_check,
+            )
+            res_dicts = _merge_area_dicts(res_dicts, gmaps_extra, city)
         if limit:
             res_dicts = res_dicts[:limit]
         return res_dicts
@@ -1957,6 +2366,14 @@ def fetch_areas(
     log(f"🔍 Searching up to {limit} areas in {city}...", "info")
     resp, fail_reason = fetch_overpass_with_backoff(query, max_retries=3, log=log)
     if not resp:
+        if source_mode == "hybrid":
+            log(f"⚠️ OSM Overpass failed ({fail_reason}). Falling back to Google Maps...", "warn")
+            return _run_google_maps_discovery(
+                city=city, target_types=target_types, limit=limit,
+                headless=headless, state_code=state_code,
+                boundary=boundary, strict_boundary=strict_boundary,
+                log=log, stop_check=stop_check,
+            )
         log(f"❌ Query failed ({fail_reason}) for '{city}'.", "error")
         return []
 
@@ -1972,7 +2389,7 @@ def fetch_areas(
         if not name:
             continue
         settle_key, settle_disp = classify_settlement(name, tags)
-        if not is_all_types and settle_key not in target_types and "named_area" not in target_types:
+        if not _matches_target_types(settle_key, target_types):
             continue
 
         geom_dict, geom_type, pts = extract_osm_element_geometry(el)

@@ -6501,7 +6501,7 @@ class JarvisApp:
                 values=(
                     area.get("name", ""),
                     area.get("parent_area", city),
-                    area.get("type", "Area"),
+                    area.get("type") or area.get("display_type", "Area"),
                     status_text,
                     area.get("geometry_type", "Point"),
                     area.get("latitude", ""),
