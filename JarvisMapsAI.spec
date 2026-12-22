@@ -15,6 +15,14 @@ for _state_dir in sorted(os.listdir(os.path.join('boundaries', 'admin'))) if os.
     _src = os.path.join('boundaries', 'admin', _state_dir)
     if os.path.isfile(os.path.join(_src, 'manifest.json')):
         datas.append((_src, os.path.join('boundaries', 'admin', _state_dir)))
+# Cached OSM state outlines (boundaries/states/<CODE>.json, each marked verified with its OSM
+# relation). Bundled so the installed app reads them locally instead of fetching them online
+# every run, and so the PIN search can check offices against their state boundary.
+_states_dir = os.path.join('boundaries', 'states')
+if os.path.isdir(_states_dir):
+    for _f in sorted(os.listdir(_states_dir)):
+        if _f.lower().endswith('.json'):
+            datas.append((os.path.join(_states_dir, _f), _states_dir))
 
 binaries = []
 hiddenimports = [
