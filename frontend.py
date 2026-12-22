@@ -5407,6 +5407,11 @@ class JarvisApp:
             # export a snapshot; the background worker keeps running unaffected.
             from utils.area_identity import assign_display_names
             assign_display_names(self.area_results, getattr(self, "_area_last_city", ""))
+            try:
+                from utils.pin_validation import validate_records
+                validate_records(self.area_results)   # flag only; PINs are never changed
+            except Exception:
+                pass
             save_area_to_excel(
                 list(self.area_results),
                 file_path
@@ -6633,6 +6638,12 @@ class JarvisApp:
         changed = set(apply_updates(self.area_results, updates))
         if not changed:
             return
+        # A PIN filled by a lookup is checked against the official directory (flag only)
+        try:
+            from utils.pin_validation import validate_changed
+            validate_changed(self.area_results, changed)
+        except Exception:
+            pass
         for i, area in enumerate(self.area_results, start=1):
             if area.get("unique_id") in changed and self.area_tree.exists(str(i)):
                 vals = list(self.area_tree.item(str(i), "values"))

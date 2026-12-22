@@ -28,6 +28,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -2328,6 +2329,16 @@ def _finalize_area_results(results: List[Dict[str, Any]], city: str,
             log(f"[ENRICH] {pending} row(s) queued for background Parent Area / District / PIN lookups.", "info")
     except Exception as exc:
         log(f"⚠️ Identity / status step skipped: {exc}", "warn")
+    # Phase 4: check existing PINs against the official directory (flag only; never assigns)
+    try:
+        from utils.pin_validation import validate_records
+        counts = validate_records(kept)
+        if counts.get("NO_DIRECTORY"):
+            log("[PIN] No official PIN directory is active; PIN existence not checked.", "info")
+        elif any(k in counts for k in ("VALID", "NOT_IN_DIRECTORY", "MALFORMED")):
+            log(f"[PIN] Checked against the official directory: {counts}", "info")
+    except Exception as exc:
+        log(f"⚠️ PIN validation skipped: {exc}", "warn")
     return kept
 
 
@@ -2360,15 +2371,31 @@ def fetch_areas(
         else:
             _safe_print(f"[{level.upper()}] {msg}")
 
+    _SEARCH_CONTEXT.pin_search = None
     results = _fetch_areas_core(
         city=city, area_type=area_type, limit=limit, log_callback=log_callback,
         source=source, headless=headless, state_code=state_code,
         strict_boundary=strict_boundary, location_type=location_type,
         stop_check=stop_check, resume=resume, background_enrichment=background_enrichment,
     )
-    return _finalize_area_results(results, city, log, state_code=state_code,
-                                  background_enrichment=background_enrichment,
-                                  include_pin_lookups=include_pin_lookups)
+    final = _finalize_area_results(results, city, log, state_code=state_code,
+                                   background_enrichment=background_enrichment,
+                                   include_pin_lookups=include_pin_lookups)
+    # Phase 4: every result of a PIN search records how its search area was built
+    meta = getattr(_SEARCH_CONTEXT, "pin_search", None)
+    if meta:
+        from utils.pin_search import describe
+        label = describe(meta)
+        for r in final:
+            r["search_area_source"] = label
+            r["search_area_method"] = meta.get("method", "")
+            r["search_area_run"] = meta.get("run_id")
+    _SEARCH_CONTEXT.pin_search = None
+    return final
+
+
+# Per-thread record of how the current search's area was resolved (PIN searches)
+_SEARCH_CONTEXT = threading.local()
 
 
 def _fetch_areas_core(
@@ -2417,14 +2444,24 @@ def _fetch_areas_core(
 
     def _resolve_boundary() -> Dict[str, Any]:
         if is_pincode:
-            return fetch_pincode_boundary(city.strip(), state_code=state_code, log_callback=log)
+            # Phase 4: official post-office points (labelled fallback to Nominatim otherwise)
+            from utils.pin_search import resolve_pin_search
+            b = resolve_pin_search(city.strip(), state_code=state_code, log=log)
+            _SEARCH_CONTEXT.pin_search = b.get("pin_search")
+            return b
         return fetch_city_boundary(city, state_code=state_code, log_callback=log)
+
+    def _pin_search_refused(b: Optional[Dict[str, Any]]) -> bool:
+        """A PIN that is malformed or not in the official directory is not searched at all."""
+        return bool(is_pincode and b and (b.get("pin_search") or {}).get("status") in ("NOT_IN_DIRECTORY", "MALFORMED"))
 
     # Google Maps-only mode
     if source_mode == "google_maps":
         boundary = None
         if city_clean not in ("india", "whole india", "all india", "bharat"):
             boundary = _resolve_boundary()
+            if _pin_search_refused(boundary):
+                return []
         gmaps_results = _run_google_maps_discovery(
             city=city, target_types=target_types, limit=limit,
             headless=headless, state_code=state_code,
@@ -2475,6 +2512,8 @@ def _fetch_areas_core(
 
     # City / locality / pincode mode
     boundary = _resolve_boundary()
+    if _pin_search_refused(boundary):
+        return []
     if not boundary.get("bbox"):
         if source_mode == "hybrid":
             log(f"⚠️ OSM boundary unavailable for '{city}'. Falling back to Google Maps discovery...", "warn")
@@ -2762,6 +2801,9 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
         "Display Name": a.get("display_name") or a.get("name", ""),
         "Unique ID": a.get("unique_id", ""),
         "Enrichment Status": a.get("enrichment_status", ""),
+        "PIN Validation": a.get("pin_validation", ""),
+        "PIN Validation Source": a.get("pin_validation_source", ""),
+        "Search Area Source": a.get("search_area_source", ""),
     } for a in areas]
     from utils.export_security import sanitize_dataframe_for_export
     from utils.area_dedup import collect_audit
@@ -2791,6 +2833,12 @@ def _export_attribution_rows(areas: List[Dict[str, Any]]) -> List[Dict[str, str]
         s = str(a.get("source") or "Unknown")
         sources[s] = sources.get(s, 0) + 1
     rows = [{"Item": "OpenStreetMap", "Details": OSM_ATTRIBUTION}]
+    # Phase 4: official PIN directory runs actually used, with GODL-India attribution
+    try:
+        from utils.pin_provenance import pin_source_rows
+        rows.extend(pin_source_rows(areas))
+    except Exception as exc:
+        rows.append({"Item": "PIN Directory", "Details": f"Source details unavailable: {exc}"})
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     codes = sorted({str(a.get("state_code") or "").upper() for a in areas if a.get("state_code")})
     for code in codes:
@@ -2835,9 +2883,11 @@ def _export_attribution_rows(areas: List[Dict[str, Any]]) -> List[Dict[str, str]
 
 def save_area_to_kml(areas: List[Dict[str, Any]], filepath: str):
     """Exports discovered areas to KML format."""
+    sources = "<br>".join(f"{r['Item']}: {r['Details']}" for r in _export_attribution_rows(areas))
     lines = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
-             '  <name>Discovered Areas - Jarvis Maps AI</name>']
+             '  <name>Discovered Areas - Jarvis Maps AI</name>',
+             f'  <description><![CDATA[{sources.replace("]]>", "]]&gt;")}]]></description>']
     for a in areas:
         name = a.get("name", "Unnamed")
         lat, lon = a.get("latitude", 0), a.get("longitude", 0)
@@ -2846,7 +2896,9 @@ def save_area_to_kml(areas: List[Dict[str, Any]], filepath: str):
         gtype = a.get("geometry_type", "Point")
         lines.append('  <Placemark>')
         lines.append(f'    <name><![CDATA[{name}]]></name>')
-        lines.append(f'    <description><![CDATA[Type: {stype}<br>State: {a.get("state", "")}<br>Parent: {a.get("parent_area", "")}]]></description>')
+        pin_line = (f'<br>PIN: {a.get("postal_code", "")} ({a.get("pin_validation", "")})'
+                    if a.get("pin_validation") else "")
+        lines.append(f'    <description><![CDATA[Type: {stype}<br>State: {a.get("state", "")}<br>Parent: {a.get("parent_area", "")}{pin_line}]]></description>')
         if geom and gtype == "Polygon" and geom.get("coordinates"):
             ring = geom["coordinates"][0]
             coords_str = " ".join(f"{p[0]},{p[1]},0" for p in ring)
@@ -2873,4 +2925,6 @@ def save_area_to_geojson(areas: List[Dict[str, Any]], filepath: str):
         props = {k: v for k, v in a.items() if k not in ("geometry", "geojson")}
         features.append({"type": "Feature", "geometry": geom, "properties": props})
     with open(filepath, "w", encoding="utf-8") as f:
-        json.dump({"type": "FeatureCollection", "features": features}, f, indent=2, ensure_ascii=False)
+        # "sources" is a GeoJSON foreign member: attribution and provenance travel with the file
+        json.dump({"type": "FeatureCollection", "features": features,
+                   "sources": _export_attribution_rows(areas)}, f, indent=2, ensure_ascii=False, default=str)

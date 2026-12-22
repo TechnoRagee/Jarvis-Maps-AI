@@ -108,8 +108,10 @@ for x in recs:
     x.setdefault("enrichment_status", "COMPLETE")
 save_area_to_excel(recs, xlsx)
 df = pd.read_excel(xlsx)
-check("X1: Display Name, Unique ID and Enrichment Status appended at the end",
-      list(df.columns)[-3:] == ["Display Name", "Unique ID", "Enrichment Status"], str(list(df.columns)[-3:]))
+_c = list(df.columns)
+check("X1: Display Name, Unique ID and Enrichment Status appended in order after the original columns",
+      _c.index("Source") < _c.index("Display Name") < _c.index("Unique ID") < _c.index("Enrichment Status"),
+      str(_c[-4:]))
 check("X2: 'Area Name' keeps the original names", list(df["Area Name"]) == originals)
 loaded = load_area_records(xlsx)
 check("X3: Boundary Validator reads the original Area Name, not the Display Name",
