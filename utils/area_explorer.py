@@ -2041,31 +2041,14 @@ def _normalize_gmaps_result(item: Dict[str, Any], fallback_city: str, state_code
 def _dedupe_area_dicts(records: List[Dict[str, Any]], city: str = "",
                        radius_m: float = 600.0) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Removes repeat pins of the same place: same normalized name within `radius_m`.
-    Catches "Paschim Vihar" vs "Paschim vihar" and three pins of one industrial area,
-    while keeping genuinely different places that share a name (e.g. two "Defence Enclave").
-    Earlier records win, so pass OSM results first.
+    Merges records proven to be the same place (matching name key AND location evidence;
+    see utils.area_dedup). Same-name places without that evidence stay separate.
+    Every merge is audited on the kept record. `radius_m` is kept for compatibility; the
+    distance limits are per type (utils.area_dedup.MERGE_DISTANCE_M).
     """
-    kept: List[Dict[str, Any]] = []
-    by_name: Dict[str, List[Dict[str, Any]]] = {}
-    removed = 0
-    for r in records:
-        key = _normalize_area_name(r.get("name", ""), city)
-        lat = float(r.get("latitude") or 0.0)
-        lon = float(r.get("longitude") or 0.0)
-        dup = False
-        for other in by_name.get(key, []):
-            olat = float(other.get("latitude") or 0.0)
-            olon = float(other.get("longitude") or 0.0)
-            if not (lat and lon and olat and olon) or haversine_m(lat, lon, olat, olon) <= radius_m:
-                dup = True
-                break
-        if dup:
-            removed += 1
-            continue
-        by_name.setdefault(key, []).append(r)
-        kept.append(r)
-    return kept, removed
+    from utils.area_dedup import dedupe_records
+    kept, audit = dedupe_records(records, city, flag_possible=False)
+    return kept, len(audit)
 
 
 def _enrich_gmaps_dicts(records: List[Dict[str, Any]], state_code: str,
@@ -2187,24 +2170,33 @@ def _run_google_maps_discovery(
 def _merge_area_dicts(primary: List[Dict[str, Any]], secondary: List[Dict[str, Any]],
                       city: str = "") -> List[Dict[str, Any]]:
     """
-    Merges OSM (primary) with Google Maps (secondary) results. A Google row is dropped when an
-    OSM row with the same normalized name lies within ~600 m, so OSM data always wins.
+    Merges OSM (primary) with Google Maps (secondary) results using the evidence rules in
+    utils.area_dedup. OSM records and polygons always win; merged Google rows are audited on
+    the kept OSM record. Same-name places without location evidence are all kept.
     """
-    merged = list(primary)
-    by_name: Dict[str, List[Tuple[float, float]]] = {}
-    for r in primary:
-        by_name.setdefault(_normalize_area_name(r.get("name", ""), city), []).append(
-            (float(r.get("latitude") or 0.0), float(r.get("longitude") or 0.0)))
-    for r in secondary:
-        key = _normalize_area_name(r.get("name", ""), city)
-        lat = float(r.get("latitude") or 0.0)
-        lon = float(r.get("longitude") or 0.0)
-        if any((not (lat and lon and plat and plon)) or haversine_m(lat, lon, plat, plon) <= 600.0
-               for plat, plon in by_name.get(key, [])):
-            continue
-        by_name.setdefault(key, []).append((lat, lon))
-        merged.append(r)
-    return merged
+    from utils.area_dedup import dedupe_records
+    kept, _ = dedupe_records(list(primary) + list(secondary), city, flag_possible=False)
+    return kept
+
+
+def _finalize_area_results(results: List[Dict[str, Any]], city: str,
+                           log: Callable[[str, str], None]) -> List[Dict[str, Any]]:
+    """
+    Final pass for every search mode: evidence-based merging (audited) and
+    "Possible Duplicate" flags for near misses. Never merges on names alone.
+    """
+    if not results:
+        return results
+    from utils.area_dedup import dedupe_records
+    try:
+        kept, audit = dedupe_records(results, city, flag_possible=True)
+    except Exception as exc:  # never lose results because of the dedup pass
+        log(f"⚠️ Duplicate check skipped: {exc}", "warn")
+        return results
+    flagged = sum(1 for r in kept if r.get("possible_duplicate"))
+    if audit or flagged:
+        log(f"[DEDUP] Merged {len(audit)} proven duplicate(s); flagged {flagged} possible duplicate(s) for review.", "info")
+    return kept
 
 
 def fetch_areas(
@@ -2221,7 +2213,39 @@ def fetch_areas(
     resume: bool = True,
 ) -> List[Dict[str, Any]]:
     """
-    Main entry point. Dispatches to:
+    Main entry point. Runs the search for the chosen mode, then a final evidence-based
+    duplicate pass (see _finalize_area_results). Same parameters as before.
+    """
+    def log(msg, level="info"):
+        if log_callback:
+            log_callback(msg, level)
+        else:
+            _safe_print(f"[{level.upper()}] {msg}")
+
+    results = _fetch_areas_core(
+        city=city, area_type=area_type, limit=limit, log_callback=log_callback,
+        source=source, headless=headless, state_code=state_code,
+        strict_boundary=strict_boundary, location_type=location_type,
+        stop_check=stop_check, resume=resume,
+    )
+    return _finalize_area_results(results, city, log)
+
+
+def _fetch_areas_core(
+    city: str,
+    area_type: Any = "all",
+    limit: Optional[int] = None,
+    log_callback: Optional[Callable[[str, str], None]] = None,
+    source: str = "hybrid",
+    headless: bool = True,
+    state_code: str = "",
+    strict_boundary: bool = True,
+    location_type: str = "City",
+    stop_check: Optional[Callable[[], bool]] = None,
+    resume: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Search dispatcher. Dispatches to:
     - Google Maps explorer when source == "google_maps"
     - Nationwide mode (India / Bharat / All India)
     - State mode (any state name or code)
@@ -2586,10 +2610,23 @@ def save_area_to_excel(areas: List[Dict[str, Any]], filepath: str):
         "Longitude": a.get("longitude", ""),
         "Google Maps URL": a.get("maps_url", ""),
         "Source": a.get("source", "OpenStreetMap"),
+        # New columns are appended at the end so existing importers (Boundary Validator,
+        # Area Explorer file loader) keep finding "Area Name" / "Parent Area" as before.
+        "Also Known As": a.get("also_known_as", ""),
+        "Possible Duplicate": a.get("possible_duplicate", ""),
     } for a in areas]
     from utils.export_security import sanitize_dataframe_for_export
+    from utils.area_dedup import collect_audit
 
-    sanitize_dataframe_for_export(pd.DataFrame(rows)).to_excel(filepath, index=False)
+    audit_cols = ["Kept Name", "Kept Source", "Kept Source ID", "Merged Name", "Merged Source",
+                  "Merged Source ID", "Merged Latitude", "Merged Longitude", "Distance (m)",
+                  "Rule", "Name Key", "Merged At"]
+    audit_df = pd.DataFrame(collect_audit(areas), columns=audit_cols)
+
+    # The data stays on the first sheet (same name as before); the audit trail is the second.
+    with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
+        sanitize_dataframe_for_export(pd.DataFrame(rows)).to_excel(writer, sheet_name="Sheet1", index=False)
+        sanitize_dataframe_for_export(audit_df).to_excel(writer, sheet_name="Merge Audit", index=False)
 
 
 def save_area_to_kml(areas: List[Dict[str, Any]], filepath: str):
