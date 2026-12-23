@@ -212,5 +212,104 @@ def validate_admin_run(conn: sqlite3.Connection, run_id: int, *, expected_state_
     }
 
 
+DEFAULT_LOCALITY_RULES: Dict[str, Any] = {
+    "district_share_note_below": 0.95,       # outline share inside its district below this -> INFO
+    "max_parent_area_km2": 60.0,             # larger outlines are noted (never used as parents)
+}
+
+
+def validate_locality_run(conn: sqlite3.Connection, run_id: int, *, active_admin_ids: Iterable[str],
+                          district_shares: Optional[Dict[str, Optional[float]]] = None,
+                          rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Validates the localities and locality_relationships of a staged run.
+
+    ERROR: no localities; missing name or geometry; outside India; district missing or not an
+    active admin unit; a relationship pointing at nothing, at itself, or a WITHIN cycle;
+    more than one WITHIN locality parent.
+    WARNING: invalid geometry (stored unchanged, not used for containment).
+    INFO: outline partly outside its district; outline too large to be a parent.
+    """
+    r = dict(DEFAULT_LOCALITY_RULES, **(rules or {}))
+    out = _Collector(conn, run_id)
+    admin_ids = set(active_admin_ids)
+    locs = [dict(x) for x in conn.execute(
+        "SELECT feature_id, name, geom_wkb, geom_valid, geom_kind, locality_type, admin_feature_id, minx, miny, "
+        "maxx, maxy FROM localities WHERE run_id = ?", (run_id,))]
+    ids = {x["feature_id"] for x in locs}
+    if not locs:
+        out.add("ERROR", "no_localities")
+    by_type: Dict[str, int] = {}
+    by_kind: Dict[str, int] = {}
+    for x in locs:
+        fid = x["feature_id"]
+        by_type[x["locality_type"] or ""] = by_type.get(x["locality_type"] or "", 0) + 1
+        by_kind[x["geom_kind"] or ""] = by_kind.get(x["geom_kind"] or "", 0) + 1
+        if not (x["name"] or "").strip():
+            out.add("ERROR", "name_missing", fid)
+        if x["geom_wkb"] is None:
+            out.add("ERROR", "geometry_missing", fid)
+            continue
+        if x["minx"] < INDIA_BBOX[0] or x["miny"] < INDIA_BBOX[1] or x["maxx"] > INDIA_BBOX[2] or x["maxy"] > INDIA_BBOX[3]:
+            out.add("ERROR", "outside_india_bbox", fid)
+        if not x["geom_valid"]:
+            g = from_wkb(x["geom_wkb"])
+            out.add("WARNING", "geometry_invalid_not_used_for_containment", fid, reason=validate(g)[1])
+        elif x["geom_kind"] == "polygon" and _km2(from_wkb(x["geom_wkb"])) > r["max_parent_area_km2"]:
+            out.add("INFO", "outline_too_large_to_be_parent", fid, area_km2=round(_km2(from_wkb(x["geom_wkb"])), 2))
+        if not x["admin_feature_id"]:
+            out.add("ERROR", "district_missing", fid)
+        elif x["admin_feature_id"] not in admin_ids:
+            out.add("ERROR", "district_not_active_admin_unit", fid, admin_feature_id=x["admin_feature_id"])
+    for fid, share in (district_shares or {}).items():
+        if share is not None and share < r["district_share_note_below"]:
+            out.add("INFO", "outline_partly_outside_district", fid, share_inside=round(share, 4))
+
+    rels = [dict(x) for x in conn.execute("SELECT * FROM locality_relationships WHERE run_id = ?", (run_id,))]
+    stats: Dict[str, int] = {}
+    within_parent: Dict[str, List[str]] = {}
+    for rel in rels:
+        key = f"{rel['relation']}/{rel['method']}/{rel['confidence']}" + (
+            "/district" if rel["parent_table"] == "admin_units" else "")
+        stats[key] = stats.get(key, 0) + 1
+        child, parent = rel["child_feature_id"], rel["parent_feature_id"]
+        if child == parent:
+            out.add("ERROR", "relationship_to_itself", child)
+        if child not in ids:
+            out.add("ERROR", "relationship_child_unknown", child)
+        target_ok = parent in admin_ids if rel["parent_table"] == "admin_units" else parent in ids
+        if not target_ok:
+            out.add("ERROR", "relationship_target_unknown", child, parent=parent, parent_table=rel["parent_table"])
+        if rel["relation"] == "WITHIN" and rel["parent_table"] == "localities":
+            within_parent.setdefault(child, []).append(parent)
+    for child, parents in within_parent.items():
+        if len(parents) > 1:
+            out.add("ERROR", "several_within_parents", child, parents=parents)
+    cycles = 0
+    for start in within_parent:
+        seen, cur = set(), start
+        while cur in within_parent and cur not in seen:
+            seen.add(cur)
+            cur = within_parent[cur][0]
+        if cur == start or (cur in seen and cur in within_parent):
+            cycles += 1
+            out.add("ERROR", "within_cycle", start)
+    with_parent = {rel["child_feature_id"] for rel in rels if rel["parent_table"] == "localities"
+                   and rel["relation"] in ("WITHIN", "ADJACENT")}
+    counts = {s: sum(1 for f in out.findings if f["severity"] == s) for s in ("ERROR", "WARNING", "INFO")}
+    return {
+        "passed": counts["ERROR"] == 0,
+        "counts": counts,
+        "localities": len(locs),
+        "by_type": dict(sorted(by_type.items())),
+        "by_geometry": dict(sorted(by_kind.items())),
+        "relationships": dict(sorted(stats.items())),
+        "parent_locality_found": len(with_parent),
+        "parent_locality_not_found": len(ids - with_parent),
+        "within_cycles": cycles,
+        "rules": r,
+        "findings": out.findings,
+    }
+
+
 def report_json(report: Dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True, default=str)

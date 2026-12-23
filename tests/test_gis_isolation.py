@@ -94,8 +94,9 @@ for f in gis_files:
             violations.append((os.path.basename(f), "__import__ call"))
 check(f"I1: no utils/gis module ({len(gis_files)} files) imports db_handler, tkinter, GeoPandas, GDAL, Fiona, "
       "pyogrio, rtree or SpatiaLite", gis_files and not violations, violations)
-# The one approved reuse: utils.area_dedup (name comparison key; standard library only).
-ALLOWED_APP_MODULES = {"utils.area_dedup"}
+# Approved reuse: utils.area_dedup (name comparison key; standard library only) and
+# utils.locality_resolver (its limits; at import it loads only utils.area_dedup).
+ALLOWED_APP_MODULES = {"utils.area_dedup", "utils.locality_resolver"}
 app_imports = set()
 for f in gis_files:
     for node in ast.walk(ast.parse(open(f, encoding="utf-8").read())):
@@ -104,7 +105,7 @@ for f in gis_files:
             app_imports.add(node.module)
         elif isinstance(node, ast.Import):
             app_imports |= {a.name for a in node.names if a.name.startswith("utils.") and not a.name.startswith("utils.gis")}
-check("I2: utils/gis imports no application module except utils.area_dedup",
+check("I2: utils/gis imports no application module except utils.area_dedup and utils.locality_resolver",
       app_imports <= ALLOWED_APP_MODULES, app_imports - ALLOWED_APP_MODULES)
 
 # ── Runtime import check in a fresh interpreter ──────────────
@@ -124,12 +125,14 @@ bad = next((line[4:] for line in out.splitlines() if line.startswith("BAD=")), N
 loaded = next((line[7:] for line in out.splitlines() if line.startswith("LOADED=")), "")
 check("I3: importing every utils.gis module loads no forbidden module (db_handler, tkinter, GeoPandas, GDAL ...)",
       proc.returncode == 0 and bad == "", out + proc.stderr)
-check("I4: the only application modules loaded are utils, utils.gis, its sub-modules and utils.area_dedup",
+check("I4: the only application modules loaded are utils, utils.gis, its sub-modules and the approved reuse",
       all(m == "utils" or m.startswith("utils.gis") or m in ALLOWED_APP_MODULES for m in loaded.split(",") if m), loaded)
 
 # ── No existing module imports utils.gis (no behaviour change) ──
 users = []
-for pattern in ("*.py", os.path.join("utils", "*.py"), os.path.join("server", "*.py"), os.path.join("tools", "*.py")):
+# Application code only. tools/ holds standalone scripts (not bundled in the app); the GIS
+# tools there (fetch_osm_localities, compare_gis_localities) use utils.gis on purpose.
+for pattern in ("*.py", os.path.join("utils", "*.py"), os.path.join("server", "*.py")):
     for f in glob.glob(os.path.join(ROOT, pattern)):
         if "utils.gis" in open(f, encoding="utf-8", errors="ignore").read():
             users.append(os.path.relpath(f, ROOT))

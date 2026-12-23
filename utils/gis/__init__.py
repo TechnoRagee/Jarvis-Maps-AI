@@ -28,7 +28,14 @@ Modules in P2 (Delhi administrative boundaries):
                           application module this package imports; standard library only)
   admin_importer          stages and validates a state's verified OSM admin boundaries
 
-Later stages: locality_resolver (GIS), gis_exporter, gis_coverage.
+Modules in P3 (Delhi localities):
+  locality_resolver       geometry assembly from Overpass data, OSM types and names, district /
+                          containment / nearest / same-as relationships (extends
+                          utils.locality_resolver and reuses its limits)
+  locality_importer       stages and validates a preserved OSM locality download
+  (download: tools/fetch_osm_localities.py; comparison: tools/compare_gis_localities.py)
+
+Later stages: gis_exporter, gis_coverage.
 """
 
 SCHEMA_VERSION = 1
