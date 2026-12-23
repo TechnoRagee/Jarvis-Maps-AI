@@ -94,9 +94,18 @@ for f in gis_files:
             violations.append((os.path.basename(f), "__import__ call"))
 check(f"I1: no utils/gis module ({len(gis_files)} files) imports db_handler, tkinter, GeoPandas, GDAL, Fiona, "
       "pyogrio, rtree or SpatiaLite", gis_files and not violations, violations)
-other_utils = [m for m in ("area_dedup", "area_explorer", "locality_resolver") if any(
-    f"utils.{m}" in open(f, encoding="utf-8").read() for f in gis_files)]
-check("I2: utils/gis imports no other application module in P1 (stays independent)", not other_utils, other_utils)
+# The one approved reuse: utils.area_dedup (name comparison key; standard library only).
+ALLOWED_APP_MODULES = {"utils.area_dedup"}
+app_imports = set()
+for f in gis_files:
+    for node in ast.walk(ast.parse(open(f, encoding="utf-8").read())):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("utils.") \
+                and not node.module.startswith("utils.gis"):
+            app_imports.add(node.module)
+        elif isinstance(node, ast.Import):
+            app_imports |= {a.name for a in node.names if a.name.startswith("utils.") and not a.name.startswith("utils.gis")}
+check("I2: utils/gis imports no application module except utils.area_dedup",
+      app_imports <= ALLOWED_APP_MODULES, app_imports - ALLOWED_APP_MODULES)
 
 # ── Runtime import check in a fresh interpreter ──────────────
 code = (
@@ -115,8 +124,8 @@ bad = next((line[4:] for line in out.splitlines() if line.startswith("BAD=")), N
 loaded = next((line[7:] for line in out.splitlines() if line.startswith("LOADED=")), "")
 check("I3: importing every utils.gis module loads no forbidden module (db_handler, tkinter, GeoPandas, GDAL ...)",
       proc.returncode == 0 and bad == "", out + proc.stderr)
-check("I4: the only application modules loaded are utils, utils.gis and its sub-modules",
-      all(m == "utils" or m.startswith("utils.gis") for m in loaded.split(",") if m), loaded)
+check("I4: the only application modules loaded are utils, utils.gis, its sub-modules and utils.area_dedup",
+      all(m == "utils" or m.startswith("utils.gis") or m in ALLOWED_APP_MODULES for m in loaded.split(",") if m), loaded)
 
 # ── No existing module imports utils.gis (no behaviour change) ──
 users = []

@@ -101,10 +101,24 @@ def register_source(db_path: str, source: Dict[str, Any]) -> None:
     _log("source_registered", source_id=source["source_id"])
 
 
+_PLACEHOLDER_NAMES = {"your name", "name", "user", "username", "unknown", "n/a", "na", "none", "-", "?",
+                      "todo", "tbd", "xxx", "someone", "me", "admin"}
+
+
+def check_verifier_name(verified_by: Optional[str]) -> str:
+    """The name of the person who verified a licence: refuses blanks and placeholders."""
+    name = " ".join((verified_by or "").split())
+    if len(name) < 2:
+        raise GisImportError("verified_by must be the name of the person who checked the licence")
+    if any(c in name for c in "<>{}[]") or name.lower().strip("\"'") in _PLACEHOLDER_NAMES:
+        raise GisImportError(f"verified_by looks like a placeholder ({name!r}); give the name of the person "
+                             "who checked the licence")
+    return name
+
+
 def verify_source_licence(db_path: str, source_id: str, verified_by: str) -> None:
     """Records that a person has checked the source's licence. Required before activation."""
-    if not verified_by or not verified_by.strip():
-        raise GisImportError("verified_by is required")
+    verified_by = check_verifier_name(verified_by)
     conn = db.connect(db_path)
     try:
         cur = conn.execute("UPDATE feature_sources SET licence_verified = 1, licence_verified_by = ?, "
@@ -395,6 +409,55 @@ def rollback_run(db_path: str, run_id: int, reason: str) -> Dict[str, Any]:
     return result
 
 
+def status_report(db_path: str) -> Dict[str, Any]:
+    conn = db.open_readonly(db_path)
+    try:
+        sources = [dict(r) for r in conn.execute(
+            "SELECT source_id, name, licence_name, licence_verified, licence_verified_by, licence_verified_at "
+            "FROM feature_sources ORDER BY source_id")]
+        runs = [dict(r) for r in conn.execute(
+            "SELECT run_id, source_id, dataset_kind, coverage_scope, source_version, status, is_test, "
+            "validated_at, activated_at, feature_counts_json, error FROM dataset_import_runs ORDER BY run_id")]
+        return {"database": db_path, "role": db.database_role(conn), "sources": sources, "runs": runs}
+    finally:
+        conn.close()
+
+
+def main(argv: List[str]) -> int:
+    """python -m utils.gis.gis_importer status | verify-licence SOURCE --by NAME | activate RUN |
+    rollback RUN --reason TEXT   [--db PATH]   (default: the production jarvis_gis.db)"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m utils.gis.gis_importer")
+    ap.add_argument("--db", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    v = sub.add_parser("verify-licence")
+    v.add_argument("source_id")
+    v.add_argument("--by", required=True)
+    a = sub.add_parser("activate")
+    a.add_argument("run_id", type=int)
+    r = sub.add_parser("rollback")
+    r.add_argument("run_id", type=int)
+    r.add_argument("--reason", required=True)
+    args = ap.parse_args(argv)
+    path = args.db or cfg.gis_db_path()
+    try:
+        if args.cmd == "status":
+            out: Any = status_report(path)
+        elif args.cmd == "verify-licence":
+            verify_source_licence(path, args.source_id, args.by)
+            out = status_report(path)["sources"]
+        elif args.cmd == "activate":
+            out = activate_run(path, args.run_id)
+        else:
+            out = rollback_run(path, args.run_id, args.reason)
+    except (GisImportError, db.GisDatabaseError) as exc:
+        print(f"Refused: {exc}")
+        return 2
+    print(json.dumps(out, indent=1, ensure_ascii=False, default=str))
+    return 0
+
+
 def purge_run(db_path: str, run_id: int) -> Dict[str, int]:
     """Deletes the rows of an inactive run (the run record stays). Refuses the rollback target."""
     conn = db.connect(db_path)
@@ -428,3 +491,8 @@ def purge_run(db_path: str, run_id: int) -> Dict[str, int]:
     conn.close()
     _log("run_purged", run_id=run_id, deleted=deleted, backup=backup["path"])
     return deleted
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))

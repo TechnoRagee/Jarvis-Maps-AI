@@ -20,10 +20,15 @@ Modules in P1:
   gis_repository          writing features (bbox from geometry) and reading active features
   spatial_engine          RTree candidates + exact Shapely checks
   gis_search              FTS5 name search over active runs
-  gis_importer            source registry, runs, staging, activation, rollback, purge
+  gis_importer            source registry, runs, staging, activation, rollback, purge, CLI
 
-Later stages (not in P1): gis_validator, gis_deduplication, locality_resolver (GIS),
-gis_exporter, gis_coverage.
+Modules in P2 (Delhi administrative boundaries):
+  gis_validator           attribute, geometry, hierarchy, coverage, overlap, name checks
+  gis_deduplication       duplicate detection (reuses utils.area_dedup.name_key - the only
+                          application module this package imports; standard library only)
+  admin_importer          stages and validates a state's verified OSM admin boundaries
+
+Later stages: locality_resolver (GIS), gis_exporter, gis_coverage.
 """
 
 SCHEMA_VERSION = 1

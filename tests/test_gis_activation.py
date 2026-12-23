@@ -105,6 +105,17 @@ e = raises(lambda: imp.activate_run(DB, r1), imp.GisImportError)
 check("L3: activation refused while the source licence is unverified",
       e is not None and "licence" in str(e) and logical_content(DB) == before)
 check("L4: a refused activation leaves the run VALIDATED", status(DB, r1) == "VALIDATED")
+bad_names = ["<your name>", "", "   ", "Your Name", "unknown", "[name]", "x", "'your name'"]
+refused = [n for n in bad_names
+           if isinstance(raises(lambda n=n: imp.verify_source_licence(DB, "synthetic", n), imp.GisImportError),
+                         imp.GisImportError)]
+ro = db.open_readonly(DB)
+still_unverified = ro.execute("SELECT licence_verified FROM feature_sources WHERE source_id='synthetic'").fetchone()[0] == 0
+ro.close()
+check("L5: placeholder or blank verifier names are refused and nothing is recorded",
+      refused == bad_names and still_unverified, set(bad_names) - set(refused))
+check("L6: real names (with spaces collapsed) are accepted by the check",
+      imp.check_verifier_name("  Asha   Verma ") == "Asha Verma" and imp.check_verifier_name("unit test") == "unit test")
 imp.verify_source_licence(DB, "synthetic", "unit test")
 
 # ── Activation ───────────────────────────────────────────────
