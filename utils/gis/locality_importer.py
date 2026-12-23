@@ -76,7 +76,11 @@ def _write_report(run_id: int, report: Dict[str, Any]) -> Dict[str, str]:
         f"- Source version: {report['source_version']} (downloaded {report['downloaded_at']})",
         f"- Result: {'PASSED' if v['passed'] else 'FAILED'} - {v['counts']['ERROR']} errors, "
         f"{v['counts']['WARNING']} warnings, {v['counts']['INFO']} notes",
-        f"- Elements in download: {report['elements']}; imported: {v['localities']}; "
+        f"- Downloads: " + "; ".join(f"{s['layer']} ({s['elements']} elements, sha256 {s['sha256'][:12]}...)"
+                                     for s in report["raw_sources"]),
+        f"- Admin-layer boundaries already in the localities download: "
+        f"{report['admin_layer_already_in_localities_download']}",
+        f"- Elements: {report['elements']}; imported: {v['localities']}; "
         f"not imported: {sum(report['not_imported_counts'].values())} {report['not_imported_counts']}",
         f"- Names: {report['names']}",
         "",
@@ -89,8 +93,9 @@ def _write_report(run_id: int, report: Dict[str, Any]) -> Dict[str, str]:
         f"without: {v['parent_locality_not_found']}",
         "", "## Findings by rule", "", "| Severity | Rule | Count |", "|---|---|---|",
         *[f"| {s} | {r} | {n} |" for (s, r), n in sorted(by_rule.items())],
-        "", "## Not imported (first 40)", "", "| Feature | Name | Reason |", "|---|---|---|",
-        *[f"| {x['feature_id']} | {x['name']} | {x['reason']} |" for x in report["not_imported"][:40]],
+        "", "## Not imported (named; first 80 - all are in the JSON report)", "", "| Feature | Name | Reason |", "|---|---|---|",
+        *[f"| {x['feature_id']} | {x['name']} | {x['reason']} |" for x in report["not_imported"]
+          if x["category"] != "excluded_unnamed"][:80],
         "",
     ]
     with open(mpath, "w", encoding="utf-8") as fh:
@@ -98,12 +103,8 @@ def _write_report(run_id: int, report: Dict[str, Any]) -> Dict[str, str]:
     return {"json": jpath, "markdown": mpath}
 
 
-def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *, raw_folder: Optional[str] = None,
-                            is_test: bool = False) -> Dict[str, Any]:
-    state = state.upper()
-    db_path = db_path or db.init_production_database()
-    cfg.ensure_dirs()
-    folder = os.path.abspath(raw_folder or latest_download(state))
+def _load(folder: str, state: str) -> Dict[str, Any]:
+    folder = os.path.abspath(folder)
     raw_root = os.path.abspath(cfg.subdir("raw"))
     if not os.path.normcase(folder).startswith(os.path.normcase(raw_root) + os.sep):
         raise LocalityImportError(f"Downloads are imported only from the GIS raw folder ({raw_root})")
@@ -114,6 +115,46 @@ def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *,
         raise LocalityImportError("Download manifest is for another state")
     if file_sha != manifest["files"]["response.json"]["sha256"]:
         raise LocalityImportError("response.json does not match the SHA-256 in its manifest")
+    layer = manifest.get("layer", "localities")
+    if layer not in ("localities", "admin8-10"):
+        raise LocalityImportError(f"Unknown download layer {layer}")
+    return {"folder": folder, "manifest": manifest, "sha256": file_sha, "bytes": os.path.getsize(resp_path),
+            "layer": layer, "elements": json.load(open(resp_path, encoding="utf-8")).get("elements", [])}
+
+
+def default_downloads(state: str) -> List[str]:
+    """The latest localities download, plus the latest admin8-10 download when there is one."""
+    out = [latest_download(state)]
+    admin = sorted(glob.glob(os.path.join(cfg.subdir("raw"), "osm", f"admin8-10-{state}-*")))
+    if admin:
+        out.append(admin[-1])
+    return out
+
+
+_CATEGORY = {"municipality": "administrative_unit", "municipal_zone": "administrative_unit"}
+
+
+def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *, raw_folder: Optional[str] = None,
+                            raw_folders: Optional[List[str]] = None, is_test: bool = False) -> Dict[str, Any]:
+    """Stages localities from one or more preserved downloads (localities layer first).
+
+    From an admin8-10 download only boundaries classified as localities are taken
+    (utils.gis.osm_admin_classifier); municipal bodies and zones belong to the municipal
+    admin run; everything else is listed as not imported with its reason.
+    """
+    from utils.gis import osm_admin_classifier as oac
+
+    state = state.upper()
+    db_path = db_path or db.init_production_database()
+    cfg.ensure_dirs()
+    folders = raw_folders or ([raw_folder] if raw_folder else default_downloads(state))
+    downloads = [_load(f, state) for f in folders]
+    downloads.sort(key=lambda d: 0 if d["layer"] == "localities" else 1)
+    if downloads[0]["layer"] != "localities":
+        raise LocalityImportError("A localities download is required")
+    first = downloads[0]
+    manifest, folder, file_sha, resp_path = (first["manifest"], first["folder"], first["sha256"],
+                                             os.path.join(first["folder"], "response.json"))
 
     live = db.open_readonly(db_path)
     try:
@@ -128,36 +169,60 @@ def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *,
     reg = {s["source_id"]: s for s in imp.load_source_registry()["sources"]}
     imp.register_source(db_path, reg[SOURCE_ID])
 
-    data = json.load(open(resp_path, encoding="utf-8"))
-    elements = data.get("elements", [])
+    elements = [e for d in downloads for e in d["elements"]]
     not_imported: List[Dict[str, Any]] = []
     locs: List[Dict[str, Any]] = []
     seen = set()
-    for e in elements:
-        tags = e.get("tags", {})
-        fid = repo.make_feature_id(SOURCE_ID, f"{e['type']}/{e['id']}")
-        if fid in seen:
-            continue
-        seen.add(fid)
-        geom, kind, problem = lres.assemble_geometry(e)
-        if geom is None:
-            not_imported.append({"feature_id": fid, "name": tags.get("name"), "reason": problem})
-            continue
-        valid, _ = validate(geom)
-        locs.append({"feature_id": fid, "source_feature_id": f"{e['type']}/{e['id']}", "name": tags.get("name"),
-                     "geom": geom, "kind": kind, "valid": valid, "tags": tags, "osm_type": e["type"]})
+    already = 0
+    for d in downloads:
+        for e in d["elements"]:
+            tags = e.get("tags", {})
+            fid = repo.make_feature_id(SOURCE_ID, f"{e['type']}/{e['id']}")
+            if fid in seen:
+                already += d["layer"] != "localities"
+                continue
+            geom, kind, problem = lres.assemble_geometry(e)
+            note: Dict[str, Any] = {}
+            if d["layer"] == "admin8-10":
+                cls, info = oac.classify(e, geom, state, districts)
+                if cls != "locality":
+                    seen.add(fid)
+                    reason = ("administrative unit (imported by the municipal admin run)"
+                              if cls in _CATEGORY else info.get("reason", cls))
+                    not_imported.append({"feature_id": fid, "name": tags.get("name"), "reason": reason,
+                                         "category": _CATEGORY.get(cls, "excluded_" + (
+                                             "unnamed" if reason == "no name" else
+                                             "geometry" if "geometry" in reason else
+                                             "other_landuse" if reason.startswith("landuse=") else
+                                             "not_settlement"))})
+                    continue
+                note = info
+            seen.add(fid)
+            if geom is None:
+                not_imported.append({"feature_id": fid, "name": tags.get("name"), "reason": problem,
+                                     "category": "geometry_not_buildable"})
+                continue
+            valid, _ = validate(geom)
+            locs.append({"feature_id": fid, "source_feature_id": f"{e['type']}/{e['id']}", "name": tags.get("name"),
+                         "geom": geom, "kind": kind, "valid": valid, "tags": tags, "osm_type": e["type"],
+                         "layer": d["layer"], "note": note})
     res = lres.resolve(locs, districts)
     outside = set(res["outside"])
     for x in locs:
         if x["feature_id"] in outside:
-            not_imported.append({"feature_id": x["feature_id"], "name": x["name"],
+            not_imported.append({"feature_id": x["feature_id"], "name": x["name"], "category": "outside_state",
                                  "reason": f"representative point outside {state}'s active districts"})
     inside = [x for x in locs if x["feature_id"] not in outside]
 
-    version = "overpass-" + str(manifest.get("osm_base_timestamp") or manifest["downloaded_at_utc"])
+    bases = [str(d["manifest"].get("osm_base_timestamp") or d["manifest"]["downloaded_at_utc"]) for d in downloads]
+    version = "overpass-" + "+".join(bases)
+    raw_sources = [{"layer": d["layer"], "folder": d["folder"], "sha256": d["sha256"], "bytes": d["bytes"],
+                    "osm_base_timestamp": d["manifest"].get("osm_base_timestamp"), "elements": len(d["elements"])}
+                   for d in downloads]
     rules = {"locality": val.DEFAULT_LOCALITY_RULES, "importer": "utils.gis.locality_importer",
              "child_share_min": lres.CHILD_SHARE_MIN, "same_as_point_m": lres.SAME_AS_POINT_M,
-             "nearest_locality_max_m": lres.NEAREST_LOCALITY_MAX_M, "max_parent_area_km2": lres.MAX_PARENT_AREA_KM2}
+             "nearest_locality_max_m": lres.NEAREST_LOCALITY_MAX_M, "max_parent_area_km2": lres.MAX_PARENT_AREA_KM2,
+             "raw_sources": raw_sources, "classifier": "utils.gis.osm_admin_classifier"}
     run_id = imp.create_run(
         db_path, source_id=SOURCE_ID, dataset_kind="localities", coverage_scope=state, source_version=version,
         source_url=manifest["endpoint"], original_crs="EPSG:4326", file_name="response.json", file_sha256=file_sha,
@@ -175,7 +240,8 @@ def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *,
                 repo.insert_feature(st, "localities", run_id, source_feature_id=x["source_feature_id"],
                                     geometry=x["geom"], name=x["name"], locality_type=lres.locality_type(x["tags"]),
                                     admin_feature_id=dist_fid, geom_kind=x["kind"], state_code=state,
-                                    attributes={"osm_type": x["osm_type"], "tags": x["tags"]})
+                                    attributes={"osm_type": x["osm_type"], "tags": x["tags"], "download_layer": x["layer"],
+                                                **({"classification": x["note"]} if x["note"] else {})})
                 for name, ntype, lang in lres.names_from_tags(x["tags"]):
                     repo.insert_name(st, run_id, "localities", x["feature_id"], name, ntype, lang)
                     names_total += 1
@@ -210,10 +276,10 @@ def import_state_localities(state: str = "DL", db_path: Optional[str] = None, *,
     report = {
         "run_id": run_id, "dataset_kind": "localities", "coverage_scope": state, "source_version": version,
         "downloaded_at": manifest["downloaded_at_utc"], "is_test": bool(is_test), "elements": len(elements),
-        "raw_folder": folder, "response_sha256": file_sha, "names": names_total,
+        "raw_sources": raw_sources, "names": names_total,
+        "admin_layer_already_in_localities_download": already,
         "source": {k: src.get(k) for k in ("source_id", "name", "licence_name", "licence_url", "attribution")},
-        "not_imported_counts": dict(Counter(
-            "outside_state" if "outside" in x["reason"] else "geometry_not_buildable" for x in not_imported)),
+        "not_imported_counts": dict(Counter(x["category"] for x in not_imported)),
         "not_imported": not_imported, "validation": report_v,
     }
     paths = _write_report(run_id, report)

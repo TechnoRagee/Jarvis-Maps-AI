@@ -409,6 +409,28 @@ def rollback_run(db_path: str, run_id: int, reason: str) -> Dict[str, Any]:
     return result
 
 
+def withdraw_run(db_path: str, run_id: int, replaced_by: int, reason: str) -> None:
+    """Marks a VALIDATED run that was never activated as SUPERSEDED by a newer VALIDATED or ACTIVE
+    run of the same dataset kind and scope, so the older run cannot be activated by mistake.
+    Its rows stay in its staging database; nothing in the live data changes."""
+    if not reason or not reason.strip():
+        raise GisImportError("A reason is required")
+    conn = db.connect(db_path)
+    try:
+        old, new = _run(conn, run_id), _run(conn, replaced_by)
+        if old["status"] != "VALIDATED":
+            raise GisImportError(f"Run {run_id} is {old['status']}; only a VALIDATED run can be withdrawn")
+        if new["status"] not in ("VALIDATED", "ACTIVE") or new["run_id"] == run_id or \
+                (new["dataset_kind"], new["coverage_scope"]) != (old["dataset_kind"], old["coverage_scope"]):
+            raise GisImportError(f"Run {replaced_by} is not a newer run of the same dataset kind and scope")
+        conn.execute("UPDATE dataset_import_runs SET status = 'SUPERSEDED', superseded_by = ?, deactivated_at = ?, "
+                     "error = ? WHERE run_id = ? AND status = 'VALIDATED'",
+                     (replaced_by, db.utc_now(), f"withdrawn before activation: {reason.strip()}", run_id))
+    finally:
+        conn.close()
+    _log("run_withdrawn", run_id=run_id, replaced_by=replaced_by, reason=reason.strip())
+
+
 def status_report(db_path: str) -> Dict[str, Any]:
     conn = db.open_readonly(db_path)
     try:

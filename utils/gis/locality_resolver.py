@@ -99,7 +99,11 @@ def locality_type(tags: Dict[str, Any]) -> str:
     if place:
         return place
     landuse = str(tags.get("landuse") or "").strip().lower()
-    return f"{landuse}_area" if landuse else "unknown"
+    if landuse:
+        return f"{landuse}_area"
+    if tags.get("boundary") == "administrative" and tags.get("admin_level"):
+        return f"admin_boundary_level_{tags['admin_level']}"
+    return "unknown"
 
 
 _NAME_KEYS = (

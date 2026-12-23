@@ -71,10 +71,13 @@ class _Collector:
 def validate_admin_run(conn: sqlite3.Connection, run_id: int, *, expected_state_code: Optional[str] = None,
                        reference_outline: Optional[BaseGeometry] = None,
                        reference_names: Optional[Dict[str, Iterable[str]]] = None,
+                       external_parents: Optional[Dict[str, Dict[str, Any]]] = None,
                        rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Validates the admin_units of a staged run. Writes quality_issues; returns the report.
 
     reference_names: {level: [official names]} - compared, never used to add or rename units.
+    external_parents: {feature_id: {"level", "geom"}} - ACTIVE admin units of other runs that
+    units of this run may name as parent (e.g. a municipal body under the state).
     """
     r = dict(DEFAULT_ADMIN_RULES, **(rules or {}))
     out = _Collector(conn, run_id)
@@ -129,14 +132,20 @@ def validate_admin_run(conn: sqlite3.Connection, run_id: int, *, expected_state_
                 out.add("INFO", "parent_not_set", u["feature_id"], level=u["level"])
             continue
         parent = by_id.get(pid)
+        external = False
+        if parent is None and pid in (external_parents or {}):
+            parent, external = external_parents[pid], True
         if parent is None:
             out.add("ERROR", "parent_not_in_run", u["feature_id"], parent_feature_id=pid)
             continue
         if LEVEL_RANK.get(parent["level"], 9) >= LEVEL_RANK.get(u["level"], 9):
             out.add("ERROR", "parent_level_not_above_child", u["feature_id"],
                     child_level=u["level"], parent_level=parent["level"])
-        if id(u) in poly_ids and id(parent) in poly_ids:
-            share = _km2(u["geom"].intersection(parent["geom"])) / max(_km2(u["geom"]), 1e-12)
+        pgeom = parent.get("geom")
+        parent_ok = (pgeom is not None and pgeom.geom_type in ("Polygon", "MultiPolygon") and pgeom.is_valid) \
+            if external else id(parent) in poly_ids
+        if id(u) in poly_ids and parent_ok:
+            share = _km2(u["geom"].intersection(pgeom)) / max(_km2(u["geom"]), 1e-12)
             if share < r["inside_parent_error_below"]:
                 out.add("ERROR", "outside_parent", u["feature_id"], share_inside=round(share, 4))
 
