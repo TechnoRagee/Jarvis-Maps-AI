@@ -553,9 +553,10 @@ class CoverageReport:
         self.end_time = time.time()
         self.raw_objects_received = self.total_raw_elements
         self.objects_after_deduplication = self.unique_named_areas
-        if self.total_tiles_planned > 0:
+        leaf_tiles = max(0, self.total_tiles_planned - self.total_tiles_subdivided)
+        if leaf_tiles > 0:
             self.geographic_tile_coverage_pct = round(
-                self.completed_tiles / self.total_tiles_planned * 100.0, 2
+                min(100.0, self.completed_tiles / leaf_tiles * 100.0), 2
             )
         else:
             self.geographic_tile_coverage_pct = 100.0 if self.unique_named_areas > 0 else 0.0
@@ -919,30 +920,22 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def stitch_osm_ways_to_polygon(members: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], str, int]:
-    """Stitches relation outer way members into GeoJSON Polygon / MultiPolygon."""
-    outer_ways = [
-        [[p["lon"], p["lat"]] for p in m.get("geometry", [])]
-        for m in members
-        if m.get("type") == "way" and m.get("role") in ("outer", "") and len(m.get("geometry", [])) >= 2
-    ]
-    if not outer_ways:
-        return None, "Point", 0
-
-    rings, used = [], [False] * len(outer_ways)
-    for i in range(len(outer_ways)):
+def _stitch_ways_to_rings(ways: List[List[List[float]]]) -> List[List[List[float]]]:
+    """Stitches open way segments into closed coordinate rings."""
+    rings, used = [], [False] * len(ways)
+    for i in range(len(ways)):
         if used[i]:
             continue
-        ring = list(outer_ways[i])
+        ring = list(ways[i])
         used[i] = True
-        for _ in range(len(outer_ways) * 2):
+        for _ in range(len(ways) * 2):
             if math.isclose(ring[0][0], ring[-1][0], abs_tol=1e-5) and math.isclose(ring[0][1], ring[-1][1], abs_tol=1e-5):
                 break
             matched = False
-            for j in range(len(outer_ways)):
+            for j in range(len(ways)):
                 if used[j]:
                     continue
-                c = outer_ways[j]
+                c = ways[j]
                 if math.isclose(ring[-1][0], c[0][0], abs_tol=1e-5) and math.isclose(ring[-1][1], c[0][1], abs_tol=1e-5):
                     ring.extend(c[1:]); used[j] = True; matched = True; break
                 elif math.isclose(ring[-1][0], c[-1][0], abs_tol=1e-5) and math.isclose(ring[-1][1], c[-1][1], abs_tol=1e-5):
@@ -953,12 +946,45 @@ def stitch_osm_ways_to_polygon(members: List[Dict[str, Any]]) -> Tuple[Optional[
             if not (math.isclose(ring[0][0], ring[-1][0], abs_tol=1e-5) and math.isclose(ring[0][1], ring[-1][1], abs_tol=1e-5)):
                 ring.append(ring[0])
             rings.append(ring)
+    return rings
 
-    if not rings:
+
+def stitch_osm_ways_to_polygon(members: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], str, int]:
+    """Stitches relation outer (and inner hole) way members into GeoJSON Polygon / MultiPolygon."""
+    outer_ways = [
+        [[p["lon"], p["lat"]] for p in m.get("geometry", [])]
+        for m in members
+        if m.get("type") == "way" and m.get("role") in ("outer", "") and len(m.get("geometry", [])) >= 2
+    ]
+    if not outer_ways:
         return None, "Point", 0
-    if len(rings) == 1:
-        return {"type": "Polygon", "coordinates": rings}, "Polygon", len(rings[0])
-    return {"type": "MultiPolygon", "coordinates": [[r] for r in rings]}, "MultiPolygon", sum(len(r) for r in rings)
+
+    inner_ways = [
+        [[p["lon"], p["lat"]] for p in m.get("geometry", [])]
+        for m in members
+        if m.get("type") == "way" and m.get("role") == "inner" and len(m.get("geometry", [])) >= 2
+    ]
+
+    outer_rings = _stitch_ways_to_rings(outer_ways)
+    if not outer_rings:
+        return None, "Point", 0
+
+    inner_rings = _stitch_ways_to_rings(inner_ways) if inner_ways else []
+    polygons: List[List[List[List[float]]]] = [[r] for r in outer_rings]
+
+    # Attach each inner ring (hole) to the outer ring containing one of its vertices
+    for hole in inner_rings:
+        sample_lon, sample_lat = hole[0][0], hole[0][1]
+        for poly in polygons:
+            outer_poly = {"type": "Polygon", "coordinates": [poly[0]]}
+            if is_point_inside_boundary(sample_lat, sample_lon, outer_poly):
+                poly.append(hole)
+                break
+
+    total_pts = sum(len(ring) for poly in polygons for ring in poly)
+    if len(polygons) == 1:
+        return {"type": "Polygon", "coordinates": polygons[0]}, "Polygon", total_pts
+    return {"type": "MultiPolygon", "coordinates": polygons}, "MultiPolygon", total_pts
 
 
 def extract_osm_element_geometry(element: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str, int]:
@@ -1014,6 +1040,42 @@ def extract_multilingual_names(tags: Dict[str, Any]) -> Tuple[str, str, str, Dic
 # ─────────────────────────────────────────────────────────────
 #  STAGE-B CLASSIFICATION (Req 4)
 # ─────────────────────────────────────────────────────────────
+
+_EXCLUDED_OSM_AMENITIES = {
+    "school", "college", "university", "kindergarten",
+    "hospital", "clinic", "doctors", "dentist", "pharmacy", "nursing_home",
+    "place_of_worship", "grave_yard", "crematorium",
+    "bus_station", "fuel", "police", "fire_station", "shelter", "animal_shelter",
+    "gym", "restaurant", "cafe", "bank", "atm",
+}
+_EXCLUDED_OSM_LANDUSES = {"cemetery", "landfill"}
+
+
+def _is_valid_osm_area_candidate(name: str, tags: Dict[str, Any]) -> bool:
+    """Stage-B filter: drop single-letter/gibberish names and clear non-area POIs/buildings."""
+    from utils.locality_resolver import is_gibberish_area_name, is_non_locality_poi_name
+
+    if is_gibberish_area_name(name):
+        return False
+
+    place = str(tags.get("place") or "").lower()
+    boundary = str(tags.get("boundary") or "").lower()
+    landuse = str(tags.get("landuse") or "").lower()
+    amenity = str(tags.get("amenity") or "").lower()
+
+    if landuse in _EXCLUDED_OSM_LANDUSES:
+        return False
+    if amenity in _EXCLUDED_OSM_AMENITIES and place not in ("city", "town", "village"):
+        return False
+
+    # High-trust admin/settlement boundaries keep their name unless gibberish
+    if boundary == "administrative" or place in ("city", "town", "village"):
+        return True
+
+    if is_non_locality_poi_name(name):
+        return False
+    return True
+
 
 def classify_settlement(name: str, tags: Dict[str, Any]) -> Tuple[str, str]:
     """
@@ -1208,59 +1270,55 @@ def enrich_parent_areas(records: List[AreaRecord], log: Optional[Callable] = Non
     if not needs:
         return records
 
-    seen_keys: Set[Tuple[float, float]] = set()
-    to_call: List[AreaRecord] = []
+    groups: Dict[Tuple[float, float], List[AreaRecord]] = {}
     for r in needs:
         k = (round(r.latitude, 3), round(r.longitude, 3))
-        if k not in seen_keys:
-            to_call.append(r)
-            seen_keys.add(k)
-    to_call = to_call[:max_enrich]
+        groups.setdefault(k, []).append(r)
+    keys = list(groups.keys())[:max_enrich]
 
     if log:
-        log(f"[HIERARCHY] Reverse-geocoding {len(to_call)} unique locations for hierarchy & parent area...", "info")
+        log(f"[HIERARCHY] Reverse-geocoding {len(keys)} unique locations for hierarchy & parent area...", "info")
 
-    for idx, r in enumerate(to_call):
-        addr, used_network = _reverse_lookup(r.latitude, r.longitude)
+    for idx, ck in enumerate(keys):
+        first = groups[ck][0]
+        addr, used_network = _reverse_lookup(first.latitude, first.longitude)
         if used_network:
             time.sleep(1.05)   # Nominatim usage policy: max 1 request per second
-        ck = (round(r.latitude, 3), round(r.longitude, 3))
-        for rec in records:
-            if (round(rec.latitude, 3), round(rec.longitude, 3)) == ck:
-                # District
-                if not rec.district and addr.get("district"):
-                    rec.district = addr["district"]
-                    rec.district_source = "Nominatim reverse geocode"
-                    if rec.hierarchy_confidence in ("LOW", "MEDIUM"):
-                        rec.hierarchy_confidence = "HIGH"
-                # Tehsil & Subdistrict (Req 3)
-                if not rec.tehsil and addr.get("tehsil"):
-                    rec.tehsil = addr["tehsil"]
-                if not rec.subdistrict and addr.get("subdistrict"):
-                    rec.subdistrict = addr["subdistrict"]
-                if not rec.city and addr.get("city"):
-                    rec.city = addr["city"]
-                if not rec.state and addr.get("state"):
-                    rec.state = addr["state"]
-                if not rec.postal_code and addr.get("postcode"):
-                    rec.postal_code = addr["postcode"]
+        for rec in groups[ck]:
+            # District
+            if not rec.district and addr.get("district"):
+                rec.district = addr["district"]
+                rec.district_source = "Nominatim reverse geocode"
+                if rec.hierarchy_confidence in ("LOW", "MEDIUM"):
+                    rec.hierarchy_confidence = "HIGH"
+            # Tehsil & Subdistrict (Req 3)
+            if not rec.tehsil and addr.get("tehsil"):
+                rec.tehsil = addr["tehsil"]
+            if not rec.subdistrict and addr.get("subdistrict"):
+                rec.subdistrict = addr["subdistrict"]
+            if not rec.city and addr.get("city"):
+                rec.city = addr["city"]
+            if not rec.state and addr.get("state"):
+                rec.state = addr["state"]
+            if not rec.postal_code and addr.get("postcode"):
+                rec.postal_code = addr["postcode"]
 
-                # Parent Area with self-parent and circular protection (Req 4)
-                cand_parent = (addr.get("suburb") or "").strip()
-                if cand_parent and not rec.parent_area:
-                    cand_clean = cand_parent.lower()
-                    name_clean = rec.name.strip().lower()
-                    # Reject candidate if candidate_parent == current_area or vice-versa
-                    if (cand_clean != name_clean and
-                        cand_clean not in name_clean and
-                        name_clean not in cand_clean):
-                        rec.parent_area = cand_parent
-                        rec.parent_source = "Nominatim reverse geocode (suburb)"
-                        if rec.hierarchy_confidence == "LOW":
-                            rec.hierarchy_confidence = "MEDIUM"
+            # Parent Area with self-parent and circular protection (Req 4)
+            cand_parent = (addr.get("suburb") or "").strip()
+            if cand_parent and not rec.parent_area:
+                cand_clean = cand_parent.lower()
+                name_clean = rec.name.strip().lower()
+                # Reject candidate if candidate_parent == current_area or vice-versa
+                if (cand_clean != name_clean and
+                    cand_clean not in name_clean and
+                    name_clean not in cand_clean):
+                    rec.parent_area = cand_parent
+                    rec.parent_source = "Nominatim reverse geocode (suburb)"
+                    if rec.hierarchy_confidence == "LOW":
+                        rec.hierarchy_confidence = "MEDIUM"
 
         if log and (idx + 1) % 50 == 0:
-            log(f"[HIERARCHY] Enriched {idx + 1}/{len(to_call)} locations...", "info")
+            log(f"[HIERARCHY] Enriched {idx + 1}/{len(keys)} locations...", "info")
 
     if log:
         enriched_p = sum(1 for r in records if r.parent_area)
@@ -1614,295 +1672,306 @@ def harvest_region_exhaustive(
             _safe_print(f"[{level.upper()}] {msg}")
 
     report = CoverageReport(region_name=region_name)
+    owns_conn = db_conn is None
     conn = db_conn or init_area_harvest_db()
+    try:
 
-    # Load actual state boundary polygon (Req 1)
-    norm_sc, norm_sn = normalize_state_code(state_code)
-    if norm_sc:
-        state_code = norm_sc
-    state_boundary: Optional[Dict[str, Any]] = None
-    if state_code:
-        state_boundary = load_state_boundary(state_code, log=log)
+        # Load actual state boundary polygon (Req 1)
+        norm_sc, norm_sn = normalize_state_code(state_code)
+        if norm_sc:
+            state_code = norm_sc
+        state_boundary: Optional[Dict[str, Any]] = None
+        if state_code:
+            state_boundary = load_state_boundary(state_code, log=log)
 
-    # Resume: load existing checkpoints (Req 2)
-    existing_checkpoints: Dict[str, Dict[str, Any]] = {}
-    if resume:
-        # Only this region's own scoped tiles; legacy unscoped "T0..." rows are ignored
-        # because other regions overwrote them.
-        prefix = region_tile_prefix(region_name, bbox)
-        existing_checkpoints = {
-            tid: t for tid, t in load_checkpoint_tiles(conn, region_name).items()
-            if tid.startswith(prefix)
-        }
-        completed_ids = {tid for tid, t in existing_checkpoints.items() if t["status"] == "COMPLETED"}
-        report.completed_tiles = len(completed_ids)
-        if completed_ids:
-            log(f"[CHECKPOINT] Resuming — {len(completed_ids)} tiles already completed, skipping them.", "info")
+        # Resume: load existing checkpoints (Req 2)
+        existing_checkpoints: Dict[str, Dict[str, Any]] = {}
+        if resume:
+            # Only this region's own scoped tiles; legacy unscoped "T0..." rows are ignored
+            # because other regions overwrote them.
+            prefix = region_tile_prefix(region_name, bbox)
+            existing_checkpoints = {
+                tid: t for tid, t in load_checkpoint_tiles(conn, region_name).items()
+                if tid.startswith(prefix)
+            }
+            completed_ids = {tid for tid, t in existing_checkpoints.items() if t["status"] == "COMPLETED"}
+            report.completed_tiles = len(completed_ids)
+            if completed_ids:
+                log(f"[CHECKPOINT] Resuming — {len(completed_ids)} tiles already completed, skipping them.", "info")
 
-    # Initialize tile queue. Tile IDs are scoped to the region (and its bbox) because
-    # tile_id is the checkpoint table's primary key: a bare "T0" was shared by every city,
-    # so one city's run overwrote another's checkpoints.
-    root_tile = QuadTile(region_tile_prefix(region_name, bbox) + "T0",
-                         bbox[0], bbox[1], bbox[2], bbox[3], depth=0)
-    tile_queue: List[QuadTile] = []
+        # Initialize tile queue. Tile IDs are scoped to the region (and its bbox) because
+        # tile_id is the checkpoint table's primary key: a bare "T0" was shared by every city,
+        # so one city's run overwrote another's checkpoints.
+        root_tile = QuadTile(region_tile_prefix(region_name, bbox) + "T0",
+                             bbox[0], bbox[1], bbox[2], bbox[3], depth=0)
+        tile_queue: List[QuadTile] = []
 
-    def _queue_unfinished(tile: QuadTile):
-        """Walk the whole split tree and queue every tile that is not finished."""
-        cp = existing_checkpoints.get(tile.tile_id)
-        status = cp["status"] if cp else None
-        if status == "SPLIT":
-            for q in tile.split_quadrants():
-                _queue_unfinished(q)
-        elif status in ("COMPLETED", "DENSITY_LIMITED"):
-            return
-        else:  # missing, PENDING, crashed PROCESSING, or FAILED (retried on resume)
-            tile_queue.append(tile)
-            if not cp or status == "FAILED":
-                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "PENDING", 0,
-                                tile.depth, tile.parent_tile_id)
+        def _queue_unfinished(tile: QuadTile):
+            """Walk the whole split tree and queue every tile that is not finished."""
+            cp = existing_checkpoints.get(tile.tile_id)
+            status = cp["status"] if cp else None
+            if status == "SPLIT":
+                for q in tile.split_quadrants():
+                    _queue_unfinished(q)
+            elif status in ("COMPLETED", "DENSITY_LIMITED"):
+                return
+            else:  # missing, PENDING, crashed PROCESSING, or FAILED (retried on resume)
+                tile_queue.append(tile)
+                if not cp or status == "FAILED":
+                    save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "PENDING", 0,
+                                    tile.depth, tile.parent_tile_id)
 
-    _queue_unfinished(root_tile)
-    if tile_queue and existing_checkpoints:
-        log(f"[CHECKPOINT] Re-queued {len(tile_queue)} unfinished tile(s) from the previous run.", "info")
+        _queue_unfinished(root_tile)
+        if tile_queue and existing_checkpoints:
+            log(f"[CHECKPOINT] Re-queued {len(tile_queue)} unfinished tile(s) from the previous run.", "info")
 
-    report.total_tiles_planned = max(1, len(tile_queue) + report.completed_tiles)
+        report.total_tiles_planned = max(1, len(tile_queue) + report.completed_tiles)
 
-    discovered_records: List[AreaRecord] = []
-    seen_osm_ids: Set[str] = set()
-    seen_geo_keys: Set[Tuple[str, int, int]] = set()
+        discovered_records: List[AreaRecord] = []
+        seen_osm_ids: Set[str] = set()
+        seen_geo_keys: Set[Tuple[str, int, int]] = set()
 
-    if resume and existing_checkpoints:
-        completed_tile_ids = {
-            tid for tid, info in existing_checkpoints.items()
-            if info.get("status") == "COMPLETED"
-        }
-        if completed_tile_ids:
-            saved_recs = load_saved_area_records_for_tiles(conn, completed_tile_ids, target_types)
-            for rec in saved_recs:
-                if rec.osm_id and rec.osm_id in seen_osm_ids:
-                    continue
-                gk = (rec.name.lower(), int(rec.latitude * 1000), int(rec.longitude * 1000))
-                if gk in seen_geo_keys:
-                    continue
-                if rec.osm_id:
-                    seen_osm_ids.add(rec.osm_id)
-                seen_geo_keys.add(gk)
-                discovered_records.append(rec)
-            if discovered_records:
-                log(f"[CHECKPOINT] Loaded {len(discovered_records)} previously saved areas from completed tiles.", "info")
+        if resume and existing_checkpoints:
+            completed_tile_ids = {
+                tid for tid, info in existing_checkpoints.items()
+                if info.get("status") == "COMPLETED"
+            }
+            if completed_tile_ids:
+                saved_recs = load_saved_area_records_for_tiles(conn, completed_tile_ids, target_types)
+                for rec in saved_recs:
+                    if rec.osm_id and rec.osm_id in seen_osm_ids:
+                        continue
+                    gk = (rec.name.lower(), int(rec.latitude * 1000), int(rec.longitude * 1000))
+                    if gk in seen_geo_keys:
+                        continue
+                    if rec.osm_id:
+                        seen_osm_ids.add(rec.osm_id)
+                    seen_geo_keys.add(gk)
+                    discovered_records.append(rec)
+                if discovered_records:
+                    log(f"[CHECKPOINT] Loaded {len(discovered_records)} previously saved areas from completed tiles.", "info")
 
-    log(f"[STATE] {region_name} | Tiles queued: {len(tile_queue)} | Existing checkpoints: {len(existing_checkpoints)}", "info")
+        log(f"[STATE] {region_name} | Tiles queued: {len(tile_queue)} | Existing checkpoints: {len(existing_checkpoints)}", "info")
 
-    while tile_queue:
-        if stop_check and stop_check():
-            log("[STOPPED] Harvest stopped by user.", "warn")
-            break
+        while tile_queue:
+            if stop_check and stop_check():
+                log("[STOPPED] Harvest stopped by user.", "warn")
+                break
 
-        tile = tile_queue.pop(0)
+            tile = tile_queue.pop(0)
 
-        # Skip already completed tiles (Req 2)
-        if tile.tile_id in existing_checkpoints and existing_checkpoints[tile.tile_id]["status"] == "COMPLETED":
-            report.completed_tiles += 1
-            continue
-
-        # Tile vs state polygon intersection check (Req 1, 9)
-        if state_boundary and state_boundary.get("polygon_geom"):
-            if not tile_intersects_polygon(tile.south, tile.west, tile.north, tile.east, state_boundary["polygon_geom"]):
-                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "COMPLETED", 0, tile.depth, tile.parent_tile_id)
+            # Skip already completed tiles (Req 2)
+            if tile.tile_id in existing_checkpoints and existing_checkpoints[tile.tile_id]["status"] == "COMPLETED":
                 report.completed_tiles += 1
                 continue
 
-        # Mark PROCESSING (Req 2 — crash recovery)
-        save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "PROCESSING", 0, tile.depth, tile.parent_tile_id)
-        report.total_queries_executed += 1
+            # Tile vs state polygon intersection check (Req 1, 9)
+            if state_boundary and state_boundary.get("polygon_geom"):
+                if not tile_intersects_polygon(tile.south, tile.west, tile.north, tile.east, state_boundary["polygon_geom"]):
+                    save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "COMPLETED", 0, tile.depth, tile.parent_tile_id)
+                    report.completed_tiles += 1
+                    continue
 
-        log(f"[TILE] id={tile.tile_id} depth={tile.depth} bbox={[round(x,4) for x in tile.bbox]}", "info")
+            # Mark PROCESSING (Req 2 — crash recovery)
+            save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "PROCESSING", 0, tile.depth, tile.parent_tile_id)
+            report.total_queries_executed += 1
 
-        query = build_stage_a_query(tile)
-        resp, failure_reason = fetch_overpass_with_backoff(query, max_retries=3, log=log)
+            log(f"[TILE] id={tile.tile_id} depth={tile.depth} bbox={[round(x,4) for x in tile.bbox]}", "info")
 
-        if resp is None:
-            # Genuine API failure — NOT zero result (Req 11)
-            report.failed_queries += 1
-            report.failed_query_count += 1
-            if tile.depth < max_depth and not tile.too_small():
-                log(f"[SPLIT] tile {tile.tile_id} failed ({failure_reason}). Subdividing into 4 quadrants...", "warn")
+            query = build_stage_a_query(tile)
+            resp, failure_reason = fetch_overpass_with_backoff(query, max_retries=3, log=log)
+
+            if resp is None:
+                # Genuine API failure — NOT zero result (Req 11)
+                report.failed_queries += 1
+                report.failed_query_count += 1
+                if tile.depth < max_depth and not tile.too_small():
+                    log(f"[SPLIT] tile {tile.tile_id} failed ({failure_reason}). Subdividing into 4 quadrants...", "warn")
+                    quads = tile.split_quadrants()
+                    for q in quads:
+                        tile_queue.insert(0, q)
+                        save_checkpoint(conn, q.tile_id, region_name, q.bbox, "PENDING", 0, q.depth, tile.tile_id)
+                    report.total_tiles_subdivided += 1
+                    report.total_tiles_planned += 4
+                    save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "SPLIT", 0, tile.depth, tile.parent_tile_id)
+                else:
+                    log(f"[FAILED] tile={tile.tile_id} — max depth/size reached, cannot subdivide. reason={failure_reason}", "error")
+                    save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "FAILED", 0, tile.depth, tile.parent_tile_id)
+                    report.failed_tiles += 1
+                continue
+
+            try:
+                elements = resp.json().get("elements", [])
+            except Exception as e:
+                log(f"[FAILED] JSON parse error for tile {tile.tile_id}: {e}", "error")
+                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "FAILED", 0, tile.depth, tile.parent_tile_id)
+                report.failed_tiles += 1
+                continue
+
+            report.successful_query_count += 1
+            log(f"[QUERY] tile={tile.tile_id} returned {len(elements)} objects", "info")
+
+            # Adaptive splitting: split if at/above SAFE_RESULT_THRESHOLD (Req 3)
+            if len(elements) >= SAFE_RESULT_THRESHOLD and not tile.too_small() and tile.depth < max_depth:
+                log(f"[SPLIT] tile={tile.tile_id} has {len(elements)} >= threshold {SAFE_RESULT_THRESHOLD}. Subdividing...", "info")
                 quads = tile.split_quadrants()
                 for q in quads:
                     tile_queue.insert(0, q)
                     save_checkpoint(conn, q.tile_id, region_name, q.bbox, "PENDING", 0, q.depth, tile.tile_id)
                 report.total_tiles_subdivided += 1
                 report.total_tiles_planned += 4
-                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "SPLIT", 0, tile.depth, tile.parent_tile_id)
-            else:
-                log(f"[FAILED] tile={tile.tile_id} — max depth/size reached, cannot subdivide. reason={failure_reason}", "error")
-                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "FAILED", 0, tile.depth, tile.parent_tile_id)
-                report.failed_tiles += 1
-            continue
+                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "SPLIT", len(elements), tile.depth, tile.parent_tile_id)
+                continue
+
+            # DENSITY_LIMITED: still overloaded but cannot subdivide further (Req 3)
+            if len(elements) >= SAFE_RESULT_THRESHOLD and (tile.too_small() or tile.depth >= max_depth):
+                log(f"[WARNING] tile={tile.tile_id} reached max depth/size while still overloaded ({len(elements)} objects). Marked DENSITY_LIMITED.", "warn")
+                save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "DENSITY_LIMITED", len(elements), tile.depth, tile.parent_tile_id)
+                report.density_limited_tiles += 1
+                report.coverage_limitations.append(f"Tile {tile.tile_id}: DENSITY_LIMITED ({len(elements)} objects)")
+
+            report.total_raw_elements += len(elements)
+            batch_records: List[AreaRecord] = []
+
+            for el in elements:
+                tags = el.get("tags", {})
+                # Stage-A: extract name (multilingual). Never drop if no name:en. (Req 4, 12)
+                name, name_en, name_native, vernacular = extract_multilingual_names(tags)
+                if not name:
+                    continue
+
+                # Stage-B: filter noise/POIs and classify (Req 4)
+                if not _is_valid_osm_area_candidate(name, tags):
+                    continue
+                settle_key, settle_disp = classify_settlement(name, tags)
+                if not _matches_target_types(settle_key, target_types):
+                    continue
+
+                el_type = el.get("type", "node")
+                el_id = str(el.get("id", ""))
+                osm_full_id = f"{el_type}/{el_id}"
+
+                # Level-1 dedup by OSM ID
+                if osm_full_id in seen_osm_ids:
+                    report.duplicates_removed += 1
+                    continue
+                seen_osm_ids.add(osm_full_id)
+
+                geom_dict, geom_type, pts = extract_osm_element_geometry(el)
+                lat, lon = 0.0, 0.0
+                if el_type == "node":
+                    lat, lon = float(el.get("lat", 0)), float(el.get("lon", 0))
+                else:
+                    center = el.get("center", {})
+                    lat = float(center.get("lat", 0)) if center else 0.0
+                    lon = float(center.get("lon", 0)) if center else 0.0
+                    if (not lat or not lon) and geom_dict and geom_type in ("Polygon", "MultiPolygon"):
+                        ring = geom_dict["coordinates"][0] if geom_type == "Polygon" else geom_dict["coordinates"][0][0]
+                        lat, lon = calculate_polygon_centroid(ring)
+
+                lat, lon = round(lat, 7), round(lon, 7)
+                if not lat or not lon:
+                    continue
+
+                # Geo-key dedup (Req 8 Level-2)
+                geo_key = (name.lower(), int(lat * 1000), int(lon * 1000))
+                if geo_key in seen_geo_keys:
+                    report.duplicates_removed += 1
+                    continue
+                seen_geo_keys.add(geo_key)
+
+                # State leakage check (Req 1, 9)
+                membership = verify_object_state(lat, lon, state_code, state_boundary)
+                if membership == "OUTSIDE_STATE" and state_boundary and state_boundary.get("verified"):
+                    report.outside_state_count += 1
+                    continue  # Reject confirmed out-of-state object from target state scan
+                elif membership == "IN_STATE":
+                    report.in_state_count += 1
+                    report.state_boundary_verified_count += 1
+                elif membership == "CROSS_BOUNDARY":
+                    report.cross_boundary_count += 1
+                else:
+                    report.unverified_state_count += 1
+                    report.state_boundary_uncertain_count += 1
+
+                report.objects_after_state_validation += 1
+                report.objects_after_classification += 1
+
+                poly_status = "FOUND" if geom_type in ("Polygon", "MultiPolygon") else "NOT_FOUND"
+                poly_conf = "HIGH" if poly_status == "FOUND" else "NONE"
+                if poly_status == "FOUND":
+                    report.polygons_found += 1
+                else:
+                    report.polygon_missing_count += 1
+                    report.points_found += 1
+
+                admin = resolve_administrative_hierarchy(tags, state_hint=state_code or region_name, lat=lat, lon=lon, name=name)
+                if admin.get("district") or admin.get("parent_area"):
+                    report.hierarchy_resolved += 1
+                else:
+                    report.hierarchy_unknown += 1
+
+                # Do not label an object as Delhi merely because it was discovered during a Delhi/NCR scan (Req 1)
+                final_state = admin["state"] or region_name
+                if membership == "OUTSIDE_STATE" and (not admin["state"] or admin["state"].lower() == region_name.lower()):
+                    final_state = "Neighboring State"
+
+                rec = AreaRecord(
+                    osm_id=osm_full_id, osm_type=el_type,
+                    name=name, name_en=name_en, name_native=name_native, vernacular_names=vernacular,
+                    settlement_type=settle_key, display_type=settle_disp,
+                    parent_area=admin["parent_area"], country=admin["country"],
+                    parent_source="OSM address tags (addr:suburb / is_in)" if admin["parent_area"] else "",
+                    district_source="OSM address tags" if admin.get("district_from_tags") else ("OSM district boundary" if admin["district"] else ""),
+                    state=final_state, state_code=admin["state_code"] or state_code,
+                    district=admin["district"], subdistrict=admin["subdistrict"],
+                    tehsil=admin["tehsil"], city=admin["city"],
+                    postal_code=tags.get("postal_code", "") or tags.get("addr:postcode", ""),
+                    latitude=lat, longitude=lon,
+                    discovery_status="FOUND",
+                    polygon_status=poly_status, polygon_match_confidence=poly_conf,
+                    geometry_type=geom_type, polygon_points=pts,
+                    geometry=geom_dict,
+                    geojson=json.dumps(geom_dict) if geom_dict else "",
+                    tile_id=tile.tile_id, source="OpenStreetMap",
+                    maps_url=f"https://www.google.com/maps/search/?api=1&query={lat},{lon}",
+                    state_membership=membership,
+                    hierarchy_confidence=admin["hierarchy_confidence"],
+                )
+                batch_records.append(rec)
+                discovered_records.append(rec)
+
+                st_key = rec.state or "Other"
+                report.state_breakdown[st_key] = report.state_breakdown.get(st_key, 0) + 1
+                report.settlement_type_breakdown[settle_key] = report.settlement_type_breakdown.get(settle_key, 0) + 1
+
+            # Enrich parent areas via Nominatim (capped per tile)
+            if batch_records:
+                batch_records = list(enrich_parent_areas(batch_records, log=log, max_enrich=min(80, len(batch_records))))
+
+            log(f"[CHECKPOINT] tile={tile.tile_id} saved | discovered={len(batch_records)}", "info")
+            save_area_records_batch(conn, batch_records)
+            report.completed_tiles += 1
+            save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "COMPLETED", len(batch_records), tile.depth, tile.parent_tile_id)
+
+        report.unique_named_areas = len(discovered_records)
+        rep_dict = report.finish()
 
         try:
-            elements = resp.json().get("elements", [])
+            report_path = os.path.join(os.path.dirname(resolve_main_db_path()), "coverage_report.json")
+            with open(report_path, "w", encoding="utf-8") as f:
+                json.dump(rep_dict, f, indent=2, ensure_ascii=False)
+            log(f"[COVERAGE] Report saved. Tile coverage: {report.geographic_tile_coverage_pct}% | Locality completeness: UNKNOWN (source-dependent)", "success")
         except Exception as e:
-            log(f"[FAILED] JSON parse error for tile {tile.tile_id}: {e}", "error")
-            save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "FAILED", 0, tile.depth, tile.parent_tile_id)
-            report.failed_tiles += 1
-            continue
+            log(f"Warning: Failed to write coverage_report.json: {e}", "warn")
 
-        report.successful_query_count += 1
-        log(f"[QUERY] tile={tile.tile_id} returned {len(elements)} objects", "info")
-
-        # Adaptive splitting: split if at/above SAFE_RESULT_THRESHOLD (Req 3)
-        if len(elements) >= SAFE_RESULT_THRESHOLD and not tile.too_small() and tile.depth < max_depth:
-            log(f"[SPLIT] tile={tile.tile_id} has {len(elements)} >= threshold {SAFE_RESULT_THRESHOLD}. Subdividing...", "info")
-            quads = tile.split_quadrants()
-            for q in quads:
-                tile_queue.insert(0, q)
-                save_checkpoint(conn, q.tile_id, region_name, q.bbox, "PENDING", 0, q.depth, tile.tile_id)
-            report.total_tiles_subdivided += 1
-            report.total_tiles_planned += 4
-            save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "SPLIT", len(elements), tile.depth, tile.parent_tile_id)
-            continue
-
-        # DENSITY_LIMITED: still overloaded but cannot subdivide further (Req 3)
-        if len(elements) >= SAFE_RESULT_THRESHOLD and (tile.too_small() or tile.depth >= max_depth):
-            log(f"[WARNING] tile={tile.tile_id} reached max depth/size while still overloaded ({len(elements)} objects). Marked DENSITY_LIMITED.", "warn")
-            save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "DENSITY_LIMITED", len(elements), tile.depth, tile.parent_tile_id)
-            report.density_limited_tiles += 1
-            report.coverage_limitations.append(f"Tile {tile.tile_id}: DENSITY_LIMITED ({len(elements)} objects)")
-
-        report.total_raw_elements += len(elements)
-        batch_records: List[AreaRecord] = []
-
-        for el in elements:
-            tags = el.get("tags", {})
-            # Stage-A: extract name (multilingual). Never drop if no name:en. (Req 4, 12)
-            name, name_en, name_native, vernacular = extract_multilingual_names(tags)
-            if not name:
-                continue
-
-            # Stage-B: classify (Req 4)
-            settle_key, settle_disp = classify_settlement(name, tags)
-            if not _matches_target_types(settle_key, target_types):
-                continue
-
-            el_type = el.get("type", "node")
-            el_id = str(el.get("id", ""))
-            osm_full_id = f"{el_type}/{el_id}"
-
-            # Level-1 dedup by OSM ID
-            if osm_full_id in seen_osm_ids:
-                report.duplicates_removed += 1
-                continue
-            seen_osm_ids.add(osm_full_id)
-
-            geom_dict, geom_type, pts = extract_osm_element_geometry(el)
-            lat, lon = 0.0, 0.0
-            if el_type == "node":
-                lat, lon = float(el.get("lat", 0)), float(el.get("lon", 0))
-            else:
-                center = el.get("center", {})
-                lat = float(center.get("lat", 0)) if center else 0.0
-                lon = float(center.get("lon", 0)) if center else 0.0
-                if (not lat or not lon) and geom_dict and geom_type in ("Polygon", "MultiPolygon"):
-                    ring = geom_dict["coordinates"][0] if geom_type == "Polygon" else geom_dict["coordinates"][0][0]
-                    lat, lon = calculate_polygon_centroid(ring)
-
-            lat, lon = round(lat, 7), round(lon, 7)
-            if not lat or not lon:
-                continue
-
-            # Geo-key dedup (Req 8 Level-2)
-            geo_key = (name.lower(), int(lat * 1000), int(lon * 1000))
-            if geo_key in seen_geo_keys:
-                report.duplicates_removed += 1
-                continue
-            seen_geo_keys.add(geo_key)
-
-            # State leakage check (Req 1, 9)
-            membership = verify_object_state(lat, lon, state_code, state_boundary)
-            if membership == "OUTSIDE_STATE" and state_boundary and state_boundary.get("verified"):
-                report.outside_state_count += 1
-                continue  # Reject confirmed out-of-state object from target state scan
-            elif membership == "IN_STATE":
-                report.in_state_count += 1
-                report.state_boundary_verified_count += 1
-            elif membership == "CROSS_BOUNDARY":
-                report.cross_boundary_count += 1
-            else:
-                report.unverified_state_count += 1
-                report.state_boundary_uncertain_count += 1
-
-            report.objects_after_state_validation += 1
-            report.objects_after_classification += 1
-
-            poly_status = "FOUND" if geom_type in ("Polygon", "MultiPolygon") else "NOT_FOUND"
-            poly_conf = "HIGH" if poly_status == "FOUND" else "NONE"
-            if poly_status == "FOUND":
-                report.polygons_found += 1
-            else:
-                report.polygon_missing_count += 1
-                report.points_found += 1
-
-            admin = resolve_administrative_hierarchy(tags, state_hint=state_code or region_name, lat=lat, lon=lon, name=name)
-            if admin.get("district") or admin.get("parent_area"):
-                report.hierarchy_resolved += 1
-            else:
-                report.hierarchy_unknown += 1
-
-            # Do not label an object as Delhi merely because it was discovered during a Delhi/NCR scan (Req 1)
-            final_state = admin["state"] or region_name
-            if membership == "OUTSIDE_STATE" and (not admin["state"] or admin["state"].lower() == region_name.lower()):
-                final_state = "Neighboring State"
-
-            rec = AreaRecord(
-                osm_id=osm_full_id, osm_type=el_type,
-                name=name, name_en=name_en, name_native=name_native, vernacular_names=vernacular,
-                settlement_type=settle_key, display_type=settle_disp,
-                parent_area=admin["parent_area"], country=admin["country"],
-                parent_source="OSM address tags (addr:suburb / is_in)" if admin["parent_area"] else "",
-                district_source="OSM address tags" if admin.get("district_from_tags") else ("OSM district boundary" if admin["district"] else ""),
-                state=final_state, state_code=admin["state_code"] or state_code,
-                district=admin["district"], subdistrict=admin["subdistrict"],
-                tehsil=admin["tehsil"], city=admin["city"],
-                postal_code=tags.get("postal_code", "") or tags.get("addr:postcode", ""),
-                latitude=lat, longitude=lon,
-                discovery_status="FOUND",
-                polygon_status=poly_status, polygon_match_confidence=poly_conf,
-                geometry_type=geom_type, polygon_points=pts,
-                geometry=geom_dict,
-                geojson=json.dumps(geom_dict) if geom_dict else "",
-                tile_id=tile.tile_id, source="OpenStreetMap",
-                maps_url=f"https://www.google.com/maps/search/?api=1&query={lat},{lon}",
-                state_membership=membership,
-                hierarchy_confidence=admin["hierarchy_confidence"],
-            )
-            batch_records.append(rec)
-            discovered_records.append(rec)
-
-            st_key = rec.state or "Other"
-            report.state_breakdown[st_key] = report.state_breakdown.get(st_key, 0) + 1
-            report.settlement_type_breakdown[settle_key] = report.settlement_type_breakdown.get(settle_key, 0) + 1
-
-        # Enrich parent areas via Nominatim (capped per tile)
-        if batch_records:
-            batch_records = list(enrich_parent_areas(batch_records, log=log, max_enrich=min(80, len(batch_records))))
-
-        log(f"[CHECKPOINT] tile={tile.tile_id} saved | discovered={len(batch_records)}", "info")
-        save_area_records_batch(conn, batch_records)
-        report.completed_tiles += 1
-        save_checkpoint(conn, tile.tile_id, region_name, tile.bbox, "COMPLETED", len(batch_records), tile.depth, tile.parent_tile_id)
-
-    report.unique_named_areas = len(discovered_records)
-    rep_dict = report.finish()
-
-    try:
-        with open("coverage_report.json", "w", encoding="utf-8") as f:
-            json.dump(rep_dict, f, indent=2, ensure_ascii=False)
-        log(f"[COVERAGE] Report saved. Tile coverage: {report.geographic_tile_coverage_pct}% | Locality completeness: UNKNOWN (source-dependent)", "success")
-    except Exception as e:
-        log(f"Warning: Failed to write coverage_report.json: {e}", "warn")
-
-    return discovered_records, report
+        return discovered_records, report
+    finally:
+        if owns_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ─────────────────────────────────────────────────────────────
@@ -2254,10 +2323,13 @@ def _run_google_maps_discovery(
     log: Callable[[str, str], None],
     stop_check: Optional[Callable[[], bool]],
     defer_lookups: bool = False,
+    district_sweep: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Runs GoogleMapsWebExplorer and returns normalized Area Explorer dictionaries.
     With defer_lookups, network reverse lookups are left to the background worker.
+    With district_sweep, loops through every verified district boundary for the state
+    so each district gets its own Google Maps result cap.
     """
     try:
         from utils.google_maps_explorer import GoogleMapsWebExplorer
@@ -2267,32 +2339,86 @@ def _run_google_maps_discovery(
 
     explorer = GoogleMapsWebExplorer(headless=headless, log_callback=log)
     gmap_types = list(target_types) if target_types else ["all"]
-    raw_items = explorer.explore(
-        city=city,
-        area_types=gmap_types,
-        limit=limit or 3500,
-        stop_check=stop_check,
-    )
-    normalized: List[Dict[str, Any]] = []
-    poly_geom = (boundary or {}).get("polygon_geom") if strict_boundary else None
-    # Without a city polygon, still confine to the state boundary when we know the state
     sc_for_bounds = state_code or (boundary or {}).get("state_code", "")
+    if not sc_for_bounds:
+        sc_for_bounds, _ = normalize_state_code(city)
+
+    poly_geom = (boundary or {}).get("polygon_geom") if strict_boundary else None
     state_geom = None
     if strict_boundary and not poly_geom and sc_for_bounds:
         sb = load_state_boundary(sc_for_bounds, log=log)
         state_geom = (sb or {}).get("polygon_geom")
+    geom = poly_geom or state_geom
+
+    # Build list of queries to run:
+    # 1) Verified districts for the state (e.g. all 13 Delhi districts)
+    # 2) Universal fallback for all other cities & single districts:
+    #    directional zones (North/South/East/West/Central) + dynamic sub-areas
+    sweep_targets: List[str] = [city]
+    if district_sweep:
+        base_city = city.split(",")[0].strip()
+        city_low = base_city.lower()
+        districts = load_state_districts(sc_for_bounds) if sc_for_bounds else {}
+        is_single_district = any(city_low == d.lower() for d in districts)
+        if districts and not is_single_district:
+            sweep_targets = [
+                f"{d_name}, {sc_for_bounds}" if city_low in d_name.lower() else f"{d_name}, {base_city}"
+                for d_name in sorted(districts.keys())
+            ]
+            log(f"🧭 [SWEEP] District-by-District Deep Sweep: {len(sweep_targets)} districts in {sc_for_bounds}.", "info")
+        else:
+            zone_targets = [f"{z} {base_city}" for z in ("North", "South", "East", "West", "Central")]
+            sub_targets: List[str] = []
+            try:
+                from utils.google_maps_explorer import fetch_dynamic_indian_subareas
+                for sa in fetch_dynamic_indian_subareas(base_city, max_items=12) or []:
+                    sa_clean = str(sa or "").strip()
+                    if sa_clean and sa_clean.lower() != city_low:
+                        sub_targets.append(f"{sa_clean}, {base_city}")
+            except Exception:
+                sub_targets = []
+            # Keep order & dedupe case-insensitively (cap dynamic sub-areas to 8)
+            seen_t: Set[str] = set()
+            sweep_targets = []
+            for t in zone_targets + sub_targets[:8]:
+                tl = t.lower()
+                if tl not in seen_t:
+                    seen_t.add(tl)
+                    sweep_targets.append(t)
+            kind = "district" if is_single_district else "city"
+            log(f"🧭 [SWEEP] Universal Deep Sweep ({kind}): {len(sweep_targets)} zones/sub-areas for '{base_city}'.", "info")
+
+    normalized: List[Dict[str, Any]] = []
     dropped_nocoord = dropped_outside = 0
-    for item in raw_items or []:
-        rec = _normalize_gmaps_result(item, city, state_code=sc_for_bounds)
-        # A row without a real pin can't be mapped, validated or confined: drop it
-        if not rec["latitude"] or not rec["longitude"]:
-            dropped_nocoord += 1
-            continue
-        geom = poly_geom or state_geom
-        if geom and not is_point_inside_boundary(rec["latitude"], rec["longitude"], geom):
-            dropped_outside += 1
-            continue
-        normalized.append(rec)
+    per_target_limit = limit or 3500
+    total_targets = len(sweep_targets)
+
+    for t_idx, target in enumerate(sweep_targets, start=1):
+        if stop_check and stop_check():
+            log("[STOPPED] District sweep stopped by user.", "warn")
+            break
+        if total_targets > 1:
+            log(f"🧭 [SWEEP {t_idx}/{total_targets}] Searching Google Maps for '{target}'...", "info")
+        raw_items = explorer.explore(
+            city=target,
+            area_types=gmap_types,
+            limit=per_target_limit,
+            stop_check=stop_check,
+        )
+        batch: List[Dict[str, Any]] = []
+        for item in raw_items or []:
+            rec = _normalize_gmaps_result(item, target, state_code=sc_for_bounds)
+            if not rec["latitude"] or not rec["longitude"]:
+                dropped_nocoord += 1
+                continue
+            if geom and not is_point_inside_boundary(rec["latitude"], rec["longitude"], geom):
+                dropped_outside += 1
+                continue
+            batch.append(rec)
+        if total_targets == 1:
+            normalized = batch
+        elif batch:
+            normalized = _merge_area_dicts(normalized, batch, city)
 
     normalized, dup_removed = _dedupe_area_dicts(normalized, city)
     if dropped_nocoord or dropped_outside or dup_removed:
@@ -2379,6 +2505,8 @@ def fetch_areas(
     resume: bool = True,
     background_enrichment: bool = False,
     include_pin_lookups: bool = False,
+    always_supplement_gmaps: bool = False,
+    district_sweep: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Main entry point. Runs the search for the chosen mode, then a final evidence-based
@@ -2400,6 +2528,8 @@ def fetch_areas(
         source=source, headless=headless, state_code=state_code,
         strict_boundary=strict_boundary, location_type=location_type,
         stop_check=stop_check, resume=resume, background_enrichment=background_enrichment,
+        always_supplement_gmaps=always_supplement_gmaps,
+        district_sweep=district_sweep,
     )
     final = _finalize_area_results(results, city, log, state_code=state_code,
                                    background_enrichment=background_enrichment,
@@ -2434,6 +2564,8 @@ def _fetch_areas_core(
     stop_check: Optional[Callable[[], bool]] = None,
     resume: bool = True,
     background_enrichment: bool = False,
+    always_supplement_gmaps: bool = False,
+    district_sweep: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Search dispatcher. Dispatches to:
@@ -2490,6 +2622,7 @@ def _fetch_areas_core(
             headless=headless, state_code=state_code,
             boundary=boundary, strict_boundary=strict_boundary,
             log=log, stop_check=stop_check, defer_lookups=background_enrichment,
+            district_sweep=district_sweep,
         )
         if gmaps_results:
             log(f"✅ Discovered {len(gmaps_results)} areas via Google Maps for '{city}'.", "success")
@@ -2562,13 +2695,15 @@ def _fetch_areas_core(
         res_dicts = [r.to_dict() for r in records]
         if strict_boundary and boundary.get("polygon_geom"):
             res_dicts = [r for r in res_dicts if is_point_inside_boundary(r["latitude"], r["longitude"], boundary["polygon_geom"])]
-        if source_mode == "hybrid" and len(res_dicts) < 25 and not (stop_check and stop_check()):
-            log(f"🌐 Supplementing sparse OSM results ({len(res_dicts)}) via Google Maps...", "info")
+        if source_mode == "hybrid" and (always_supplement_gmaps or len(res_dicts) < 25) and not (stop_check and stop_check()):
+            reason = "full Hybrid merge" if always_supplement_gmaps else f"sparse OSM results ({len(res_dicts)})"
+            log(f"🌐 Supplementing OSM results ({reason}) via Google Maps...", "info")
             gmaps_extra = _run_google_maps_discovery(
                 city=city, target_types=target_types, limit=limit,
                 headless=headless, state_code=effective_state_code,
                 boundary=boundary, strict_boundary=strict_boundary,
                 log=log, stop_check=stop_check, defer_lookups=background_enrichment,
+                district_sweep=district_sweep,
             )
             res_dicts = _merge_area_dicts(res_dicts, gmaps_extra, city)
         if limit:
@@ -2607,13 +2742,15 @@ def _fetch_areas_core(
     elements = resp.json().get("elements", [])
     results: List[AreaRecord] = []
     seen: Set[Tuple] = set()
+    effective_state_code = state_code or boundary.get("state_code", "")
+    state_boundary = load_state_boundary(effective_state_code, log=log) if effective_state_code else None
 
     for el in elements:
-        if limit and len(results) >= limit:
-            break
         tags = el.get("tags", {})
         name, name_en, name_native, vernacular = extract_multilingual_names(tags)
         if not name:
+            continue
+        if not _is_valid_osm_area_candidate(name, tags):
             continue
         settle_key, settle_disp = classify_settlement(name, tags)
         if not _matches_target_types(settle_key, target_types):
@@ -2634,6 +2771,10 @@ def _fetch_areas_core(
             if not is_point_inside_boundary(lat, lon, boundary["polygon_geom"]):
                 continue
 
+        membership = verify_object_state(lat, lon, effective_state_code, state_boundary)
+        if membership == "OUTSIDE_STATE" and state_boundary and state_boundary.get("verified"):
+            continue
+
         dup_key = (name.lower(), round(lat, 4), round(lon, 4))
         if dup_key in seen:
             continue
@@ -2641,7 +2782,7 @@ def _fetch_areas_core(
 
         poly_status = "FOUND" if geom_type in ("Polygon", "MultiPolygon") else "NOT_FOUND"
         poly_conf = "HIGH" if poly_status == "FOUND" else "NONE"
-        admin = resolve_administrative_hierarchy(tags, state_hint=state_code, lat=lat, lon=lon, name=name)
+        admin = resolve_administrative_hierarchy(tags, state_hint=effective_state_code, lat=lat, lon=lon, name=name)
 
         rec = AreaRecord(
             osm_id=f"{el_type}/{el.get('id')}", osm_type=el_type,
@@ -2650,7 +2791,7 @@ def _fetch_areas_core(
             parent_area=admin["parent_area"], country=admin["country"],
             parent_source="OSM address tags (addr:suburb / is_in)" if admin["parent_area"] else "",
             district_source="OSM address tags" if admin.get("district_from_tags") else ("OSM district boundary" if admin["district"] else ""),
-            state=admin["state"] or state_code, state_code=admin["state_code"],
+            state=admin["state"] or effective_state_code, state_code=admin["state_code"],
             district=admin["district"], subdistrict=admin["subdistrict"],
             tehsil=admin["tehsil"], city=admin["city"] or city,
             latitude=lat, longitude=lon, discovery_status="FOUND",
@@ -2659,6 +2800,7 @@ def _fetch_areas_core(
             geojson=json.dumps(geom_dict) if geom_dict else "",
             source="OpenStreetMap",
             maps_url=f"https://www.google.com/maps/search/?api=1&query={lat},{lon}",
+            state_membership=membership,
             hierarchy_confidence=admin["hierarchy_confidence"],
         )
         results.append(rec)
@@ -2667,7 +2809,19 @@ def _fetch_areas_core(
         results = list(enrich_parent_areas(results, log=log, max_enrich=min(200, len(results))))
         log(f"✅ Discovered {len(results)} areas in {city}.", "success")
 
-    return [r.to_dict() for r in results]
+    res_dicts = [r.to_dict() for r in results]
+    if source_mode == "hybrid" and len(res_dicts) < 25 and not (stop_check and stop_check()):
+        log(f"🌐 Supplementing sparse OSM results ({len(res_dicts)}) via Google Maps...", "info")
+        gmaps_extra = _run_google_maps_discovery(
+            city=city, target_types=target_types, limit=limit,
+            headless=headless, state_code=effective_state_code,
+            boundary=boundary, strict_boundary=strict_boundary,
+            log=log, stop_check=stop_check, defer_lookups=background_enrichment,
+        )
+        res_dicts = _merge_area_dicts(res_dicts, gmaps_extra, city)
+    if limit:
+        res_dicts = res_dicts[:limit]
+    return res_dicts
 
 
 # ─────────────────────────────────────────────────────────────

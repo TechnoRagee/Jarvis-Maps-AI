@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jarvis Maps AI — GIS Studio Map</title>
+  <link id="leaflet-css" rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #map { width: 100%; height: 100%; background: #0B0F17; overflow: hidden; font-family: "Segoe UI", "Inter", system-ui, sans-serif; color: #F1F5F9; }
+
+    /* Glass Floating Surfaces */
+    .glass {
+      background: rgba(20, 27, 39, 0.94);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid #243044;
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
+    }
+
+    /* ── Top-Left Floating Queue Card ───────────────────────────────────── */
+    #queue-card {
+      position: absolute; top: 14px; left: 14px; width: 332px; z-index: 1000;
+      display: flex; flex-direction: column; overflow: hidden;
+      transition: max-height 0.2s ease;
+    }
+    #queue-card.hidden { display: none; }
+    .omni-row { display: flex; align-items: center; padding: 8px 10px; gap: 6px; border-bottom: 1px solid #243044; }
+    #omni-input {
+      flex: 1; background: #0E1420; border: 1px solid #243044; border-radius: 7px;
+      color: #F1F5F9; padding: 7px 10px; font-size: 12px; outline: none;
+    }
+    #omni-input:focus { border-color: #0EA5E9; }
+    .icon-btn {
+      width: 30px; height: 30px; border-radius: 7px; border: 1px solid #243044;
+      background: #0F1623; color: #94A3B8; cursor: pointer; font-size: 13px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .icon-btn:hover { background: #1B2434; color: #F1F5F9; border-color: #0EA5E9; }
+    #queue-body { display: flex; flex-direction: column; }
+    #queue-body.collapsed { display: none; }
+    #queue-list { max-height: 210px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+    .q-item {
+      display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 7px;
+      background: rgba(15, 22, 35, 0.72); border: 1px solid transparent; cursor: pointer; font-size: 12px;
+    }
+    .q-item:hover { background: #1B2434; border-color: #243044; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .dot.pending { background: #64748B; }
+    .dot.running { background: #F59E0B; box-shadow: 0 0 8px #F59E0B; animation: pulse 1.1s infinite; }
+    .dot.traced  { background: #10B981; }
+    .dot.failed  { background: #EF4444; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .q-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .q-meta { font-family: "Cascadia Mono","Consolas",monospace; font-size: 10px; color: #94A3B8; }
+    .q-del { background: transparent; border: none; color: #64748B; cursor: pointer; font-size: 13px; padding: 0 2px; }
+    .q-del:hover { color: #EF4444; }
+    .q-empty { text-align: center; padding: 14px 8px; color: #64748B; font-size: 11px; }
+    .q-actions { display: flex; gap: 6px; padding: 0 10px 8px 10px; }
+    .sec-btn {
+      flex: 1; padding: 5px 8px; border-radius: 7px; border: 1px solid #243044;
+      background: #0F1623; color: #CBD5E1; cursor: pointer; font-size: 11px; font-weight: 600;
+    }
+    .sec-btn:hover { background: #1B2434; border-color: #0EA5E9; color: #FFF; }
+    #trace-btn {
+      margin: 0 10px 10px 10px; padding: 9px 12px; border-radius: 8px; border: 1px solid #22D3EE;
+      background: #0EA5E9; color: #FFFFFF; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    #trace-btn:hover { background: #0284C7; }
+    #trace-btn.running { background: rgba(239, 68, 68, 0.22); border-color: #EF4444; color: #FCA5A5; }
+
+    /* ── Bottom-Left Layer Switcher ─────────────────────────────────────── */
+    #layer-pill {
+      position: absolute; bottom: 26px; left: 14px; z-index: 1000;
+      display: flex; padding: 3px; gap: 3px; border-radius: 9px;
+    }
+    .layer-btn {
+      border: none; background: transparent; color: #94A3B8; padding: 5px 11px;
+      border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .layer-btn:hover { color: #F1F5F9; background: rgba(255,255,255,0.06); }
+    .layer-btn.active { background: #0EA5E9; color: #FFFFFF; }
+    #layer-hint {
+      position: absolute; bottom: 64px; left: 14px; z-index: 1000;
+      font-size: 10px; color: #FCD34D; padding: 4px 9px; display: none;
+    }
+
+    /* ── Bottom-Right Zoom & Fit Controls ───────────────────────────────── */
+    #map-controls {
+      position: absolute; bottom: 26px; right: 14px; z-index: 1000;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .ctrl-btn {
+      width: 34px; height: 34px; border: none; background: transparent;
+      color: #E2E8F0; font-size: 16px; cursor: pointer; border-bottom: 1px solid #243044;
+    }
+    .ctrl-btn:last-child { border-bottom: none; font-size: 13px; }
+    .ctrl-btn:hover { background: #1B2434; color: #22D3EE; }
+
+    /* ── Bottom-Center Collapsible Results Drawer ───────────────────────── */
+    #results-drawer {
+      position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+      z-index: 1000; width: min(760px, calc(100% - 340px)); min-width: 240px;
+      overflow: hidden;
+    }
+    #results-drawer.hidden { display: none; }
+    #results-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 12px; cursor: pointer; font-size: 11px; font-weight: 600; color: #E2E8F0;
+    }
+    #results-bar:hover { background: rgba(255,255,255,0.03); }
+    #results-table-wrap { max-height: 200px; overflow: auto; border-top: 1px solid #243044; display: none; }
+    #results-drawer.open #results-table-wrap { display: block; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    th {
+      position: sticky; top: 0; background: #141B27; color: #94A3B8; text-align: left;
+      padding: 6px 8px; border-bottom: 1px solid #0EA5E9; font-size: 10px;
+    }
+    td { padding: 5px 8px; border-bottom: 1px solid #1C2536; color: #CBD5E1; white-space: nowrap; }
+    tr:hover td { background: rgba(14, 165, 233, 0.12); cursor: pointer; }
+    .exp-link { color: #22D3EE; cursor: pointer; text-decoration: none; font-weight: 600; margin-right: 6px; }
+    .exp-link:hover { text-decoration: underline; }
+
+    /* Key-free Dark OSM tile filter (only affects basemap tiles, not overlays) */
+    .leaflet-tile-pane .osm-dark-tiles {
+      filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%) saturate(75%);
+    }
+
+    /* Dark Leaflet Popup styling */
+    .leaflet-popup-content-wrapper { background: #141B27; color: #F1F5F9; border: 1px solid #243044; border-radius: 9px; }
+    .leaflet-popup-tip { background: #141B27; }
+    .leaflet-control-attribution { background: rgba(11, 15, 23, 0.78) !important; color: #94A3B8 !important; font-size: 9px !important; }
+    .leaflet-control-attribution a { color: #38BDF8 !important; }
+    .pop-title { font-weight: 700; font-size: 12px; margin-bottom: 4px; color: #F1F5F9; }
+    .pop-meta { font-family: "Cascadia Mono","Consolas",monospace; font-size: 10px; color: #94A3B8; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Top-Left Floating Queue Card -->
+  <div id="queue-card" class="glass">
+    <div class="omni-row">
+      <input id="omni-input" type="text" placeholder="Add locality &amp; press Enter…" />
+      <button class="icon-btn" id="btn-collapse-q" title="Collapse queue">▾</button>
+    </div>
+    <div id="queue-body">
+      <div id="queue-list"><div class="q-empty">No areas queued yet</div></div>
+      <div class="q-actions">
+        <button class="sec-btn" id="btn-load-file">Load File</button>
+        <button class="sec-btn" id="btn-clear-q">Clear</button>
+      </div>
+      <button id="trace-btn">▶ Trace Boundaries</button>
+    </div>
+  </div>
+
+  <!-- Bottom-Left Layer Switcher -->
+  <div id="layer-hint" class="glass"></div>
+  <div id="layer-pill" class="glass">
+    <button class="layer-btn active" data-layer="osm">Map</button>
+    <button class="layer-btn" data-layer="dark">Dark</button>
+    <button class="layer-btn" data-layer="satellite">Satellite</button>
+  </div>
+
+  <!-- Bottom-Right Zoom & Fit All -->
+  <div id="map-controls" class="glass">
+    <button class="ctrl-btn" id="btn-zoom-in" title="Zoom in">+</button>
+    <button class="ctrl-btn" id="btn-zoom-out" title="Zoom out">−</button>
+    <button class="ctrl-btn" id="btn-fit-all" title="Fit all boundaries">⌖</button>
+  </div>
+
+  <!-- Bottom-Center Collapsible Results Drawer -->
+  <div id="results-drawer" class="glass">
+    <div id="results-bar">
+      <span id="results-title">Traced Results (0)</span>
+      <span id="results-chevron">▲ Details / Export</span>
+    </div>
+    <div id="results-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Query</th><th>Status</th><th>Display Name</th><th>Points</th><th>Time (s)</th><th>Exports</th>
+          </tr>
+        </thead>
+        <tbody id="results-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const CARTO_API_KEY = "__CARTO_API_KEY__";
+    const SHOW_QUEUE = __SHOW_QUEUE__;
+    const SHOW_RESULTS = __SHOW_RESULTS__;
+
+    if (!SHOW_QUEUE) document.getElementById("queue-card").classList.add("hidden");
+    if (!SHOW_RESULTS) document.getElementById("results-drawer").classList.add("hidden");
+
+    let bridge = null;
+    let map = null;
+    let tileLayers = {};
+    let currentLayer = null;
+    let boundaryLayers = {};
+    let routeLayers = [];
+    let markerLayers = [];
+    let queueItems = [];      // [{name, status, points, time_s, display_name}]
+    let isRunning = false;
+
+    function initMap() {
+      map = L.map("map", { zoomControl: false, center: [28.6139, 77.2090], zoom: 11 });
+
+      tileLayers.osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap contributors"
+      });
+      tileLayers.satellite = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        { maxZoom: 19, attribution: "Tiles &copy; Esri" }
+      );
+      if (CARTO_API_KEY) {
+        tileLayers.dark = L.tileLayer(
+          `https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}.png?key=${CARTO_API_KEY}`,
+          { maxZoom: 19, attribution: "&copy; CARTO &copy; OpenStreetMap" }
+        );
+      } else {
+        tileLayers.dark = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          className: "osm-dark-tiles",
+          attribution: "&copy; OpenStreetMap contributors"
+        });
+      }
+      window.setLayer("osm");
+    }
+
+    window.setLayer = function (name) {
+      const hint = document.getElementById("layer-hint");
+      hint.style.display = "none";
+      const next = tileLayers[name] || tileLayers.osm;
+      if (currentLayer) map.removeLayer(currentLayer);
+      currentLayer = next.addTo(map);
+      document.querySelectorAll(".layer-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.layer === name);
+      });
+    };
+
+    function renderQueue() {
+      const el = document.getElementById("queue-list");
+      if (!queueItems.length) {
+        el.innerHTML = '<div class="q-empty">No areas queued yet</div>';
+        return;
+      }
+      el.innerHTML = queueItems.map((it, i) => `
+        <div class="q-item" data-idx="${i}">
+          <span class="dot ${it.status || 'pending'}"></span>
+          <span class="q-name" title="${it.name}">${it.name}</span>
+          <span class="q-meta">${it.points ? it.points + ' pts' : (it.status || 'pending')}</span>
+          <button class="q-del" data-del="${i}" title="Remove">×</button>
+        </div>
+      `).join("");
+      el.querySelectorAll(".q-item").forEach(row => {
+        row.addEventListener("click", (e) => {
+          if (e.target.dataset.del !== undefined) return;
+          const idx = Number(row.dataset.idx);
+          if (queueItems[idx]) window.focusBoundary(queueItems[idx].name);
+        });
+      });
+      el.querySelectorAll("[data-del]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.del);
+          const removed = queueItems.splice(idx, 1)[0];
+          renderQueue();
+          if (bridge && removed) bridge.onAreaRemoved(removed.name);
+        });
+      });
+    }
+
+    function renderResults() {
+      const tbody = document.getElementById("results-tbody");
+      const done = queueItems.filter(it => it.status === "traced" || it.status === "failed");
+      document.getElementById("results-title").textContent = `Traced Results (${done.length})`;
+      tbody.innerHTML = done.map(it => {
+        const stColor = it.status === "traced" ? "#10B981" : "#EF4444";
+        const enc = encodeURIComponent(it.name);
+        return `
+          <tr data-name="${it.name}">
+            <td>${it.name}</td>
+            <td style="color:${stColor};font-weight:700;">${it.status.toUpperCase()}</td>
+            <td>${it.display_name || it.name}</td>
+            <td>${it.points || 0}</td>
+            <td>${it.time_s || ""}</td>
+            <td>
+              <a class="exp-link" data-exp="geojson" data-area="${enc}">GeoJSON</a>
+              <a class="exp-link" data-exp="kml" data-area="${enc}">KML</a>
+              <a class="exp-link" data-exp="geotiff" data-area="${enc}">GeoTIFF</a>
+            </td>
+          </tr>`;
+      }).join("");
+      tbody.querySelectorAll("tr").forEach(tr => {
+        tr.addEventListener("click", (e) => {
+          if (e.target.dataset.exp) {
+            e.stopPropagation();
+            if (bridge) bridge.onExportRequested(e.target.dataset.exp, decodeURIComponent(e.target.dataset.area));
+            return;
+          }
+          window.focusBoundary(tr.dataset.name);
+        });
+      });
+    }
+
+    // ── Python → JS Contract ─────────────────────────────────────────────
+    window.addQueuedName = function (name) {
+      const clean = String(name || "").trim();
+      if (!clean) return;
+      if (!queueItems.some(i => i.name.toLowerCase() === clean.toLowerCase())) {
+        queueItems.push({ name: clean, status: "pending", points: 0, time_s: "", display_name: clean });
+        renderQueue();
+      }
+    };
+
+    window.updateAreaStatus = function (name, status, meta) {
+      const key = String(name || "").trim().toLowerCase();
+      let item = queueItems.find(i => i.name.toLowerCase() === key);
+      if (!item) {
+        item = { name: String(name || "").trim(), status: status || "pending", points: 0, time_s: "", display_name: name };
+        queueItems.push(item);
+      }
+      item.status = status || item.status;
+      if (meta) {
+        if (meta.points !== undefined) item.points = meta.points;
+        if (meta.time_s !== undefined) item.time_s = meta.time_s;
+        if (meta.display_name) item.display_name = meta.display_name;
+      }
+      if (status === "running") {
+        isRunning = true;
+        const tb = document.getElementById("trace-btn");
+        tb.textContent = "■ Stop";
+        tb.classList.add("running");
+      }
+      renderQueue();
+      renderResults();
+    };
+
+    window.setRunningState = function (running) {
+      isRunning = !!running;
+      const tb = document.getElementById("trace-btn");
+      tb.textContent = isRunning ? "■ Stop" : "▶ Trace Boundaries";
+      tb.classList.toggle("running", isRunning);
+    };
+
+    window.addBoundaryGeoJSON = function (feature, meta) {
+      if (!feature || !map) return;
+      const name = (meta && meta.name) || (feature.properties && feature.properties.name) || "Boundary";
+      if (boundaryLayers[name]) {
+        map.removeLayer(boundaryLayers[name]);
+      }
+      const layer = L.geoJSON(feature, {
+        style: { color: "#EA4335", weight: 2.5, fillColor: "#EA4335", fillOpacity: 0.14 }
+      }).addTo(map);
+      layer.on("mouseover", () => layer.setStyle({ fillOpacity: 0.26, weight: 3 }));
+      layer.on("mouseout", () => layer.setStyle({ fillOpacity: 0.14, weight: 2.5 }));
+      const pts = (meta && meta.points) || 0;
+      const ts = (meta && meta.time_s) || "";
+      layer.bindPopup(
+        `<div class="pop-title">${name}</div>` +
+        `<div class="pop-meta">${pts} vertices${ts ? ' · ' + ts + 's' : ''}</div>` +
+        `<a class="exp-link" onclick="window._exp('geojson','${encodeURIComponent(name)}')">GeoJSON</a>` +
+        `<a class="exp-link" onclick="window._exp('kml','${encodeURIComponent(name)}')">KML</a>` +
+        `<a class="exp-link" onclick="window._exp('geotiff','${encodeURIComponent(name)}')">GeoTIFF</a>`
+      );
+      boundaryLayers[name] = layer;
+      window.fitAllBoundaries();
+    };
+
+    window._exp = function (fmt, encName) {
+      if (bridge) bridge.onExportRequested(fmt, decodeURIComponent(encName));
+    };
+
+    window.addRoutePolyline = function (coords, label, color) {
+      if (!map || !coords || !coords.length) return;
+      const pl = L.polyline(coords, { color: color || "#0EA5E9", weight: 4, opacity: 0.9 }).addTo(map);
+      if (label) pl.bindPopup(`<div class="pop-title">${label}</div>`);
+      routeLayers.push(pl);
+    };
+
+    window.addMarker = function (lat, lng, label, color) {
+      if (!map) return;
+      const m = L.circleMarker([lat, lng], {
+        radius: 6, color: "#FFFFFF", weight: 1.5, fillColor: color || "#0EA5E9", fillOpacity: 0.95
+      }).addTo(map);
+      if (label) m.bindPopup(`<div class="pop-title">${label}</div><div class="pop-meta">${lat.toFixed(5)}, ${lng.toFixed(5)}</div>`);
+      markerLayers.push(m);
+    };
+
+    window.clearOverlays = function () {
+      Object.values(boundaryLayers).forEach(l => map.removeLayer(l));
+      boundaryLayers = {};
+      routeLayers.forEach(l => map.removeLayer(l));
+      routeLayers = [];
+      markerLayers.forEach(l => map.removeLayer(l));
+      markerLayers = [];
+    };
+
+    window.clearAll = function () {
+      window.clearOverlays();
+      queueItems = [];
+      renderQueue();
+      renderResults();
+    };
+
+    window.fitAllBoundaries = function () {
+      const group = L.featureGroup([
+        ...Object.values(boundaryLayers),
+        ...routeLayers,
+        ...markerLayers
+      ]);
+      if (group.getLayers().length) {
+        map.fitBounds(group.getBounds().pad(0.14), { maxZoom: 15 });
+      }
+    };
+
+    window.focusBoundary = function (name) {
+      const layer = boundaryLayers[name];
+      if (layer && layer.getBounds) {
+        map.flyToBounds(layer.getBounds().pad(0.18), { duration: 0.55 });
+        layer.openPopup();
+      }
+    };
+
+    // ── Wire Controls ────────────────────────────────────────────────────
+    document.getElementById("omni-input").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const val = e.target.value.trim();
+      if (!val) return;
+      window.addQueuedName(val);
+      e.target.value = "";
+      if (bridge) bridge.onAreaAdded(val);
+    });
+    document.getElementById("btn-collapse-q").addEventListener("click", () => {
+      const body = document.getElementById("queue-body");
+      const collapsed = body.classList.toggle("collapsed");
+      document.getElementById("btn-collapse-q").textContent = collapsed ? "▸" : "▾";
+    });
+    document.getElementById("btn-load-file").addEventListener("click", () => {
+      if (bridge) bridge.onLoadFileRequested();
+    });
+    document.getElementById("btn-clear-q").addEventListener("click", () => {
+      window.clearAll();
+      if (bridge) bridge.onQueueCleared();
+    });
+    document.getElementById("trace-btn").addEventListener("click", () => {
+      if (!bridge) return;
+      if (isRunning) {
+        bridge.onStopRequested();
+      } else {
+        bridge.onTraceRequested(JSON.stringify(queueItems.map(i => i.name)));
+      }
+    });
+    document.querySelectorAll(".layer-btn").forEach(btn => {
+      btn.addEventListener("click", () => window.setLayer(btn.dataset.layer));
+    });
+    document.getElementById("btn-zoom-in").addEventListener("click", () => map && map.zoomIn());
+    document.getElementById("btn-zoom-out").addEventListener("click", () => map && map.zoomOut());
+    document.getElementById("btn-fit-all").addEventListener("click", () => window.fitAllBoundaries());
+    document.getElementById("results-bar").addEventListener("click", () => {
+      const d = document.getElementById("results-drawer");
+      const open = d.classList.toggle("open");
+      document.getElementById("results-chevron").textContent = open ? "▼ Collapse" : "▲ Details / Export";
+    });
+
+    // Boot Leaflet + QWebChannel (injected via QWebEngineScript at DocumentCreation)
+    initMap();
+    if (typeof QWebChannel !== "undefined" && typeof qt !== "undefined" && qt.webChannelTransport) {
+      new QWebChannel(qt.webChannelTransport, (channel) => {
+        bridge = channel.objects.mapBridge;
+        if (bridge && bridge.onMapReady) bridge.onMapReady();
+      });
+    }
+  </script>
+</body>
+</html>

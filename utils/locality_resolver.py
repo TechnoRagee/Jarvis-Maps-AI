@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import re
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from utils.area_dedup import name_key, type_class, source_id
 
@@ -35,7 +36,80 @@ CONF_HIGH, CONF_LOW, CONF_NOT_FOUND = "HIGH", "LOW", "NOT_FOUND"
 
 # Settlement types that can never be a parent locality
 _NON_PARENT_TYPES = {"society", "market_mandi", "industrial_area", "institutional", "town",
-                     "block", "pocket", "phase", "sector", "gali_lane", "tehsil_taluk", "cantt"}
+                     "block", "pocket", "phase", "sector", "gali_lane", "tehsil_taluk", "cantt",
+                     "district", "state"}
+
+# Known Delhi district / historic-district polygons that must not act as locality parents
+_EXCLUDED_DISTRICT_PARENT_KEYS = {
+    "west delhi", "east delhi", "north delhi", "south delhi", "new delhi",
+    "central delhi", "central north delhi", "old delhi",
+    "north west delhi", "north east delhi", "south west delhi", "south east delhi",
+    "shahdara",
+}
+
+# Suffix/context words that indicate a genuine locality/street rather than a standalone POI
+_LOCALITY_CONTEXT_RE = re.compile(
+    r"\b(nagar|vihar|colony|enclave|bagh|puram|puri|ganj|garh|marg|road|rd|lane|gali|"
+    r"chowk|bazaar|bazar|market|sector|block|pocket|phase|village|extension|extn|ext|"
+    r"estate|kunj|lok|sarai|abad|wala|khurd|kalan|cantt|cantonment|complex)\b",
+    re.IGNORECASE,
+)
+
+# Clear non-locality POIs, institutions, businesses, residences, and civic landmarks
+_NON_LOCALITY_POI_RE = re.compile(
+    r"\b("
+    r"public school|high school|secondary school|senior secondary|school|vidyalaya|"
+    r"college|university|institute of|academy|"
+    r"hospital|nursing home|clinic|dispensary|diagnostic|pathology|pharmacy|medical cent(?:er|re)|"
+    r"temple|mandir|mosque|masjid|gurudwara|gurdwara|church|cathedral|dargah|shrine|samadhi|"
+    r"landfill|dumping ground|flyash dump|cemetery|graveyard|kabristan|crematorium|shamshan|"
+    r"bus station|bus stand|bus depot|bus terminal|isbt|metro station|metro depot|railway station|"
+    r"gate no\.?\s*\d+|helipad|airport terminal|"
+    r"software solutions|private limited|pvt\.?\s*ltd\.?|p\.?\s*ltd\.?|llp|"
+    r"office|headquarters|gym|fitness cent(?:er|re)|hotel|resort|marquis|marriott|"
+    r"showroom|equipment shop|plant nursery|nursery|shop|petrol pump|gas station|fuel station|"
+    r"residence|house|hostel|cow shelter|gaushala|shelter|"
+    r"play\s*ground|stadium|police station|fire station|lawn|building"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Plot/house-code patterns like "P 102" or "S9 Building"
+_PLOT_CODE_RE = re.compile(r"^[A-Za-z]{1,2}\s+\d{1,5}[A-Za-z]?$")
+_ALPHA_NUM_CODE_RE = re.compile(r"^[A-Za-z]-?\d+[A-Za-z]?$")
+_SINGLE_ASCII_LETTER_RE = re.compile(r"^[A-Za-z]$")
+_SHORT_LOWER_CONSONANTS_RE = re.compile(r"^[b-df-hj-np-tv-xz]{2,3}$")
+_ONLY_DIGITS_OR_PUNCT_RE = re.compile(r"^[\d\s\-_./\\,;:]+$")
+
+
+def is_gibberish_area_name(name: str) -> bool:
+    """Return True for single-letter, pure-number, plot-code, or short consonant-only junk names."""
+    s = (name or "").strip()
+    if not s:
+        return True
+    # Never drop non-ASCII (e.g. Hindi/Devanagari) script names as gibberish.
+    if any(ord(ch) > 127 for ch in s):
+        return False
+    if _ONLY_DIGITS_OR_PUNCT_RE.match(s):
+        return True
+    if _SINGLE_ASCII_LETTER_RE.match(s):
+        return True
+    if _SHORT_LOWER_CONSONANTS_RE.match(s):
+        return True
+    if _PLOT_CODE_RE.match(s):
+        return True
+    return False
+
+
+def is_non_locality_poi_name(name: str) -> bool:
+    """Return True when a name clearly describes a standalone POI/building rather than a locality."""
+    s = (name or "").strip()
+    if not s:
+        return False
+    # Preserve genuine locality/street names like "Mandir Marg", "Hospital Road", "School Lane".
+    if _LOCALITY_CONTEXT_RE.search(s):
+        return False
+    return bool(_NON_LOCALITY_POI_RE.search(s))
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -82,9 +156,20 @@ def _is_osm(rec: Dict[str, Any]) -> bool:
     return bool(rec.get("osm_id")) or str(rec.get("source") or "").lower().startswith("openstreetmap")
 
 
-def _can_be_parent(rec: Dict[str, Any]) -> bool:
+def _can_be_parent(rec: Dict[str, Any], district_keys: Optional[Set[str]] = None, city: str = "") -> bool:
     st = str(rec.get("settlement_type") or "").lower()
-    return _is_osm(rec) and st not in _NON_PARENT_TYPES and type_class(rec) == "locality"
+    if not _is_osm(rec) or st in _NON_PARENT_TYPES or type_class(rec) != "locality":
+        return False
+    name = str(rec.get("name") or "").strip()
+    if is_gibberish_area_name(name) or is_non_locality_poi_name(name):
+        return False
+    nk = name_key(name, city)
+    raw_low = re.sub(r"\s+", " ", name.lower()).strip()
+    if raw_low in _EXCLUDED_DISTRICT_PARENT_KEYS or raw_low.endswith((" district", " division")):
+        return False
+    if district_keys and (nk in district_keys or raw_low in district_keys):
+        return False
+    return True
 
 
 def _label(rec: Dict[str, Any]) -> str:
@@ -141,10 +226,18 @@ def resolve_parent_areas(records: List[Dict[str, Any]], city: str = "") -> Dict[
     from shapely.strtree import STRtree
     from shapely.ops import nearest_points
 
+    # Collect known district names from the dataset so district polygons are never used as parents
+    district_keys: Set[str] = set()
+    for r in records:
+        d = str(r.get("district") or "").strip()
+        if d:
+            district_keys.add(name_key(d, city))
+            district_keys.add(re.sub(r"\s+", " ", d.lower()).strip())
+
     # Candidate parents from OSM records in this result set
     poly_recs, polys, pt_recs = [], [], []
     for r in records:
-        if not _can_be_parent(r):
+        if not _can_be_parent(r, district_keys=district_keys, city=city):
             continue
         g = _polygon(r)
         p = _point(r)

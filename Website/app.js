@@ -5,13 +5,13 @@
 
 // Production Release Metadata
 const RELEASE_CONFIG = {
-  version: "v1.1.0-LTS",
-  filename: "JarvisMapsAI_Setup_v1.1.exe",
-  filesize: "232.7 MB",
-  sha256: "ac46381cfa813939fa7e94f358e3f901b53812426ede989489f5ccc06ca062e5",
-  downloadUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe",
+  version: "v1.2.0-LTS",
+  filename: "JarvisMapsAI_Setup_v1.2.0.exe",
+  filesize: "141.5 MB",
+  sha256: "59475ef9768f2c8e67f5d66303ab1459a584821bfee4bb568bf2461dc773ef46",
+  downloadUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.2.0/JarvisMapsAI_Setup_v1.2.0.exe",
   zipFilename: "JarvisMapsAI_Windows_x64.zip",
-  zipUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.1.0/JarvisMapsAI_Setup_v1.1.exe"
+  zipUrl: "https://github.com/TechnoRagee/Jarvis-Maps-AI/releases/download/v1.2.0/JarvisMapsAI_Setup_v1.2.0.exe"
 };
 
 // 1. Router System
@@ -458,7 +458,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const copyPsBtns = document.querySelectorAll(".btn-copy-powershell");
   copyPsBtns.forEach(btn => {
     btn.addEventListener("click", () => {
-      const psCmd = `Get-FileHash -Path .\\JarvisMapsAI_Setup_v1.1.exe -Algorithm SHA256`;
+      const psCmd = `Get-FileHash -Path .\\JarvisMapsAI_Setup_v1.2.0.exe -Algorithm SHA256`;
       copyText(psCmd, "Copied PowerShell validation command to clipboard!");
     });
   });

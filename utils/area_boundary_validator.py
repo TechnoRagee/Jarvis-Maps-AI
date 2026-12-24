@@ -527,8 +527,8 @@ class AreaBoundaryValidator:
                     except Exception:
                         pass
 
-                    # Boundary confirmed if locality DOM overview or red perimeter outline is present
-                    has_bnd = bool(has_locality_dom or has_red_outline)
+                    # Boundary confirmed only when a red perimeter outline is rendered on the map canvas
+                    has_bnd = bool(has_red_outline)
                     elapsed = time.time() - t_start
 
                     # Extract coordinates and zoom from URL

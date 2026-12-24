@@ -257,7 +257,10 @@ def strip_city_suffix(name: str, city: str) -> str:
     """'Ashok nagar delhi' -> 'Ashok nagar'; 'Delhi Housing Society' is left alone."""
     n = str(name or "").strip()
     city_disp = display_city_name(city).lower()
-    for cw in sorted({city_disp, "new delhi", "delhi"} - {""}, key=len, reverse=True):
+    city_variants = {city_disp} - {""}
+    if city_disp in ("delhi", "new delhi"):
+        city_variants |= {"delhi", "new delhi"}
+    for cw in sorted(city_variants, key=len, reverse=True):
         m = re.search(rf"[\s,]+{re.escape(cw)}\s*$", n, re.I)
         # Keep "South Delhi", "North East Delhi", "Outer Delhi": those are district names
         before = n[: m.start()].strip(" ,").split()[-1].lower() if m and n[: m.start()].strip(" ,") else ""
@@ -319,7 +322,9 @@ def clean_parent_area(address: str, name: str, city: str) -> str:
         return ""
     city_disp = display_city_name(city).lower()
     name_l = str(name or "").strip().lower()
-    city_words = {"delhi", "new delhi", city_disp} if city_disp else {"delhi", "new delhi"}
+    city_words = {city_disp} if city_disp else set()
+    if city_disp in ("delhi", "new delhi"):
+        city_words |= {"delhi", "new delhi"}
 
     address = _PUA_RE.sub("", str(address))
     # Plus codes, even when glued to the next word ("M62J+5FVPopular place ...")
@@ -768,10 +773,17 @@ class GoogleMapsWebExplorer:
         target_limit = 3500 if is_max else max(10, int(limit))
 
         self.log(f"🌐 Initializing Google Maps Universal Explorer for '{city}'...", "info")
-        driver = setup_driver(headless=self.headless)
+        driver = None
 
         all_results = []
         seen_keys = set()
+
+        def _matches_target_type(area_type_label: str) -> bool:
+            if not target_types or "all" in target_types:
+                return True
+            norm_type = re.sub(r"\s*/\s*", "_", area_type_label.strip().lower()).replace(" ", "_")
+            norm_type = _key_aliases.get(norm_type, norm_type)
+            return norm_type in target_types
 
         is_pan_india = city.lower() in ("india", "all india", "whole india", "bharat", "pan india", "entire india")
 
@@ -891,6 +903,7 @@ class GoogleMapsWebExplorer:
                     queries.append(f"areas in {z} {city}")
 
         try:
+            driver = setup_driver(headless=self.headless)
             # ── PASS 1: Sector Autocomplete Discovery ──────────────────────
             # Suggestions are only search *terms*. Each one is looked up on Google Maps in
             # PASS 2, and kept only if a real place with coordinates comes back.
@@ -967,13 +980,16 @@ class GoogleMapsWebExplorer:
                             if (direct_name and lat is not None and lng is not None
                                     and _is_area_category(direct_cat, direct_name)
                                     and not mentions_other_city(direct_name, city)):
+                                area_type = _infer_area_type(direct_cat, direct_name)
+                                if not _matches_target_type(area_type):
+                                    continue
                                 key = (direct_name.lower(), round(lat, 4), round(lng, 4))
                                 if key not in seen_keys:
                                     seen_keys.add(key)
                                     all_results.append({
                                         "name": direct_name,
                                         "parent_area": parent_fallback,
-                                        "type": _infer_area_type(direct_cat, direct_name),
+                                        "type": area_type,
                                         "latitude": lat,
                                         "longitude": lng,
                                         "google_maps_url": driver.current_url,
@@ -1020,6 +1036,8 @@ class GoogleMapsWebExplorer:
 
                         parent = clean_parent_area(address, name, city) or parent_fallback
                         area_type = _infer_area_type(category, name)
+                        if not _matches_target_type(area_type):
+                            continue
                         # "Block B" -> "Block B, Sarita Vihar"; dropped when the colony is unknown
                         qualified = qualify_bare_unit(name, parent, parent_fallback)
                         if not qualified:
@@ -1070,9 +1088,10 @@ class GoogleMapsWebExplorer:
             self.log(f"✅ Google Maps search finished. Total {len(all_results)} areas extracted.", "success")
 
         finally:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
 
         return all_results

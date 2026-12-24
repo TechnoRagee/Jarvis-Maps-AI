@@ -6201,6 +6201,78 @@ class JarvisApp:
             justify="left",
         ).pack(side="left")
 
+        fresh_row = tk.Frame(engine_card, bg=BG_CARD)
+        fresh_row.pack(fill="x", pady=(6, 0))
+        self.area_fresh_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            fresh_row,
+            text="Force fresh re-fetch (ignore cached tiles)",
+            variable=self.area_fresh_var,
+            font=FONT_NORMAL,
+            bg=BG_CARD,
+            fg=TEXT_WHITE,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_WHITE,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            fresh_row,
+            text="Re-queries OpenStreetMap instead of reusing saved tiles (use if categories like ward/society/village are missing)",
+            font=FONT_SMALL,
+            bg=BG_CARD,
+            fg=TEXT_GRAY,
+            wraplength=260,
+            justify="left",
+        ).pack(side="left")
+
+        hybrid_gmaps_row = tk.Frame(engine_card, bg=BG_CARD)
+        hybrid_gmaps_row.pack(fill="x", pady=(6, 0))
+        self.area_hybrid_gmaps_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            hybrid_gmaps_row,
+            text="Always include Google Maps in Hybrid",
+            variable=self.area_hybrid_gmaps_var,
+            font=FONT_NORMAL,
+            bg=BG_CARD,
+            fg=TEXT_WHITE,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_WHITE,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            hybrid_gmaps_row,
+            text="Merges Google Maps even when OSM returns 25+ areas (slower, finds Google-only colonies/societies)",
+            font=FONT_SMALL,
+            bg=BG_CARD,
+            fg=TEXT_GRAY,
+            wraplength=260,
+            justify="left",
+        ).pack(side="left")
+
+        sweep_row = tk.Frame(engine_card, bg=BG_CARD)
+        sweep_row.pack(fill="x", pady=(6, 0))
+        self.area_district_sweep_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            sweep_row,
+            text="Deep District Sweep (Google Maps per district)",
+            variable=self.area_district_sweep_var,
+            font=FONT_NORMAL,
+            bg=BG_CARD,
+            fg=TEXT_WHITE,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_WHITE,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            sweep_row,
+            text="Loops through every verified district (e.g. all 13 Delhi districts) for deeper Google Maps coverage",
+            font=FONT_SMALL,
+            bg=BG_CARD,
+            fg=TEXT_GRAY,
+            wraplength=260,
+            justify="left",
+        ).pack(side="left")
+
         # =========================
         # RIGHT: Results Card
         # =========================
@@ -6491,8 +6563,11 @@ class JarvisApp:
                 strict_boundary=strict_boundary,
                 location_type=location_type,
                 stop_check=self.area_stop_event.is_set,
+                resume=not self.area_fresh_var.get(),
                 background_enrichment=True,
                 include_pin_lookups=self._area_include_pin(),
+                always_supplement_gmaps=self.area_hybrid_gmaps_var.get(),
+                district_sweep=self.area_district_sweep_var.get(),
             ) or []
 
             # Hand results to the UI thread; it sets self.area_results in _area_show_results
@@ -6644,10 +6719,17 @@ class JarvisApp:
             validate_changed(self.area_results, changed)
         except Exception:
             pass
+        # Parent Area changes may disambiguate duplicate display names
+        try:
+            from utils.area_identity import assign_display_names
+            assign_display_names(self.area_results, getattr(self, "_area_last_city", ""))
+        except Exception:
+            pass
         for i, area in enumerate(self.area_results, start=1):
             if area.get("unique_id") in changed and self.area_tree.exists(str(i)):
                 vals = list(self.area_tree.item(str(i), "values"))
                 if len(vals) >= 2:
+                    vals[0] = area.get("display_name") or area.get("name", "")
                     vals[1] = area.get("parent_area", "")
                     self.area_tree.item(str(i), values=vals)
 
@@ -6691,9 +6773,17 @@ class JarvisApp:
             self.area_status.config(text="⚠ No areas found")
             return
 
-        # Insert rows
+        # Insert rows respecting the active polygon-status filter; keep blank parent blank
+        filter_mode = getattr(self, "area_filter_var", None)
+        mode = filter_mode.get() if filter_mode else "all"
         for i, area in enumerate(results, start=1):
             p_status = area.get("polygon_status")
+            if mode == "found" and p_status != "FOUND":
+                continue
+            if mode == "retry" and p_status != "NEEDS_RETRY":
+                continue
+            if mode == "none" and p_status != "NOT_FOUND":
+                continue
             if p_status == "FOUND":
                 status_text = "✅ FOUND"
                 tag = "polygon_found"
@@ -6710,7 +6800,7 @@ class JarvisApp:
                 iid=str(i),
                 values=(
                     area.get("display_name") or area.get("name", ""),
-                    area.get("parent_area", city),
+                    area.get("parent_area", ""),
                     area.get("type") or area.get("display_type", "Area"),
                     status_text,
                     area.get("geometry_type", "Point"),
