@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from ui.map.map_widget import MapCanvasWidget
 from ui.theme import DANGER, SUCCESS, WARNING
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.path_picker import PathDisplayEdit
 from ui.widgets.toast import show_toast
@@ -130,7 +131,7 @@ class BoundaryValidatorTab(QWidget):
         splitter.setChildrenCollapsible(False)
 
         left = QWidget(splitter)
-        left.setMinimumWidth(330)
+        left.setMinimumWidth(270)
         left.setMaximumWidth(400)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 8, 0)
@@ -260,8 +261,10 @@ class BoundaryValidatorTab(QWidget):
         self._btn_excel.setDisabled(True)
         self._btn_excel.clicked.connect(self._export_excel)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_start)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addStretch(1)
         b_lay.addWidget(self._btn_tracer)
         b_lay.addWidget(self._btn_excel)
@@ -345,6 +348,7 @@ class BoundaryValidatorTab(QWidget):
         self._progress.setRange(0, len(self._records))
         self._progress.setValue(0)
         self._progress.show()
+        self._eta_badge.start(len(self._records), "Validating")
         self.busy_changed.emit(True, f"Validating 0/{len(self._records)}...")
 
         self._validator = AreaBoundaryValidator(
@@ -370,6 +374,7 @@ class BoundaryValidatorTab(QWidget):
         self._progress.setValue(tested)
         self._kpi_valid.set_value(stats.get("valid", 0))
         self._kpi_none.set_value(stats.get("no_boundary", 0))
+        self._eta_badge.update_progress(tested, total, "Validating")
         self.busy_changed.emit(True, f"Validating {tested}/{total}...")
 
     def _log_message(self, msg: str, tag: str) -> None:
@@ -392,6 +397,7 @@ class BoundaryValidatorTab(QWidget):
             except Exception as exc:
                 self._log_drawer.append_log(f"Could not save validation results to History: {exc}", "warn")
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Done")
         msg = f"Validation complete: {summary.get('validated', 0)} confirmed, {summary.get('no_boundary', 0)} without boundary"
         self.status_changed.emit(msg)
         show_toast(self.window(), msg, "success")

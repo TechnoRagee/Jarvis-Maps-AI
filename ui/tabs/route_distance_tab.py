@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from ui.map.map_widget import MapCanvasWidget
 from ui.theme import ACCENT_CYAN_LIGHT, DANGER, SUCCESS, WARNING
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.toast import show_toast
 
@@ -128,7 +129,7 @@ class RouteDistanceTab(QWidget):
         splitter.setChildrenCollapsible(False)
 
         left = QWidget(splitter)
-        left.setMinimumWidth(330)
+        left.setMinimumWidth(270)
         left.setMaximumWidth(420)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 8, 0)
@@ -282,8 +283,10 @@ class RouteDistanceTab(QWidget):
         self._btn_csv.setDisabled(True)
         self._btn_csv.clicked.connect(self._export_csv)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_start)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addStretch(1)
         b_lay.addWidget(self._btn_excel)
         b_lay.addWidget(self._btn_csv)
@@ -364,6 +367,7 @@ class RouteDistanceTab(QWidget):
         self._progress.setValue(0)
         self._progress.show()
         self._done_count = 0
+        self._eta_badge.start(len(self._rows), "Routing")
         self.busy_changed.emit(True, f"Routing 0/{len(self._rows)}...")
 
         self._runner = RouteDistanceRunner(
@@ -388,6 +392,7 @@ class RouteDistanceTab(QWidget):
         self._model.update_row(idx, row)
         self._done_count = getattr(self, "_done_count", 0) + 1
         self._progress.setValue(self._done_count)
+        self._eta_badge.update_progress(self._done_count, len(self._rows), "Routing")
         self.busy_changed.emit(True, f"Routing {self._done_count}/{len(self._rows)}...")
         self._update_kpis()
 
@@ -412,6 +417,7 @@ class RouteDistanceTab(QWidget):
             except Exception as exc:
                 self._log_drawer.append_log(f"Could not save routes to History: {exc}", "warn")
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Done")
         self.status_changed.emit(f"Route distance finished ({len(rows)} pairs)")
         show_toast(self.window(), "Route distances calculated", "success")
 

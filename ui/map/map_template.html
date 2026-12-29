@@ -22,12 +22,14 @@
 
     /* ── Top-Left Floating Queue Card ───────────────────────────────────── */
     #queue-card {
-      position: absolute; top: 14px; left: 14px; width: 332px; z-index: 1000;
+      position: absolute; top: 14px; left: 14px;
+      width: 332px; max-width: calc(100% - 28px);
+      max-height: calc(100% - 96px); z-index: 1000;
       display: flex; flex-direction: column; overflow: hidden;
       transition: max-height 0.2s ease;
     }
     #queue-card.hidden { display: none; }
-    .omni-row { display: flex; align-items: center; padding: 8px 10px; gap: 6px; border-bottom: 1px solid #243044; }
+    .omni-row { display: flex; align-items: center; padding: 8px 10px; gap: 6px; border-bottom: 1px solid #243044; flex-shrink: 0; }
     #omni-input {
       flex: 1; background: #0E1420; border: 1px solid #243044; border-radius: 7px;
       color: #F1F5F9; padding: 7px 10px; font-size: 12px; outline: none;
@@ -39,9 +41,9 @@
       display: flex; align-items: center; justify-content: center;
     }
     .icon-btn:hover { background: #1B2434; color: #F1F5F9; border-color: #0EA5E9; }
-    #queue-body { display: flex; flex-direction: column; }
+    #queue-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
     #queue-body.collapsed { display: none; }
-    #queue-list { max-height: 210px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+    #queue-list { flex: 1 1 auto; min-height: 44px; max-height: 210px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
     .q-item {
       display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 7px;
       background: rgba(15, 22, 35, 0.72); border: 1px solid transparent; cursor: pointer; font-size: 12px;
@@ -244,20 +246,40 @@
       });
     };
 
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function encodeAttrArg(value) {
+      return encodeURIComponent(String(value ?? "")).replace(/'/g, "%27");
+    }
+
     function renderQueue() {
       const el = document.getElementById("queue-list");
       if (!queueItems.length) {
         el.innerHTML = '<div class="q-empty">No areas queued yet</div>';
         return;
       }
-      el.innerHTML = queueItems.map((it, i) => `
+      const MAX_VISIBLE = 150;
+      const shown = queueItems.slice(0, MAX_VISIBLE);
+      const hiddenCount = queueItems.length - shown.length;
+      el.innerHTML = shown.map((it, i) => {
+        const safeName = escapeHtml(it.name);
+        const safeStatus = escapeHtml(it.status || "pending");
+        const safeDotClass = ["pending", "running", "traced", "failed"].includes(it.status) ? it.status : "pending";
+        return `
         <div class="q-item" data-idx="${i}">
-          <span class="dot ${it.status || 'pending'}"></span>
-          <span class="q-name" title="${it.name}">${it.name}</span>
-          <span class="q-meta">${it.points ? it.points + ' pts' : (it.status || 'pending')}</span>
+          <span class="dot ${safeDotClass}"></span>
+          <span class="q-name" title="${safeName}">${safeName}</span>
+          <span class="q-meta">${it.points ? escapeHtml(it.points) + ' pts' : safeStatus}</span>
           <button class="q-del" data-del="${i}" title="Remove">×</button>
-        </div>
-      `).join("");
+        </div>`;
+      }).join("") + (hiddenCount > 0 ? `<div class="q-empty">+ ${hiddenCount} more in queue (${queueItems.length} total)</div>` : "");
       el.querySelectorAll(".q-item").forEach(row => {
         row.addEventListener("click", (e) => {
           if (e.target.dataset.del !== undefined) return;
@@ -281,14 +303,18 @@
       document.getElementById("results-title").textContent = `Traced Results (${done.length})`;
       tbody.innerHTML = done.map(it => {
         const stColor = it.status === "traced" ? "#10B981" : "#EF4444";
-        const enc = encodeURIComponent(it.name);
+        const enc = encodeAttrArg(it.name);
+        const safeName = escapeHtml(it.name);
+        const safeDisplay = escapeHtml(it.display_name || it.name);
+        const safeStatus = escapeHtml(it.status.toUpperCase());
+        const safeTime = escapeHtml(it.time_s || "");
         return `
-          <tr data-name="${it.name}">
-            <td>${it.name}</td>
-            <td style="color:${stColor};font-weight:700;">${it.status.toUpperCase()}</td>
-            <td>${it.display_name || it.name}</td>
-            <td>${it.points || 0}</td>
-            <td>${it.time_s || ""}</td>
+          <tr data-name="${safeName}">
+            <td>${safeName}</td>
+            <td style="color:${stColor};font-weight:700;">${safeStatus}</td>
+            <td>${safeDisplay}</td>
+            <td>${escapeHtml(it.points || 0)}</td>
+            <td>${safeTime}</td>
             <td>
               <a class="exp-link" data-exp="geojson" data-area="${enc}">GeoJSON</a>
               <a class="exp-link" data-exp="kml" data-area="${enc}">KML</a>
@@ -316,6 +342,39 @@
         queueItems.push({ name: clean, status: "pending", points: 0, time_s: "", display_name: clean });
         renderQueue();
       }
+    };
+
+    window.addQueuedNamesBulk = function (names) {
+      if (!Array.isArray(names) || !names.length) return;
+      const seen = new Set(queueItems.map(i => i.name.toLowerCase()));
+      let added = 0;
+      for (const raw of names) {
+        const clean = String(raw || "").trim();
+        if (!clean) continue;
+        const k = clean.toLowerCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          queueItems.push({ name: clean, status: "pending", points: 0, time_s: "", display_name: clean });
+          added++;
+        }
+      }
+      if (added > 0) renderQueue();
+    };
+
+    window.setAllStatuses = function (names, status) {
+      if (!Array.isArray(names) || !names.length) return;
+      const targets = new Set(names.map(n => String(n || "").trim().toLowerCase()));
+      for (const it of queueItems) {
+        if (targets.has(it.name.toLowerCase())) it.status = status || it.status;
+      }
+      if (status === "running") {
+        isRunning = true;
+        const tb = document.getElementById("trace-btn");
+        tb.textContent = "■ Stop";
+        tb.classList.add("running");
+      }
+      renderQueue();
+      renderResults();
     };
 
     window.updateAreaStatus = function (name, status, meta) {
@@ -361,12 +420,15 @@
       layer.on("mouseout", () => layer.setStyle({ fillOpacity: 0.14, weight: 2.5 }));
       const pts = (meta && meta.points) || 0;
       const ts = (meta && meta.time_s) || "";
+      const safeName = escapeHtml(name);
+      const safeTs = escapeHtml(ts);
+      const encName = encodeAttrArg(name);
       layer.bindPopup(
-        `<div class="pop-title">${name}</div>` +
-        `<div class="pop-meta">${pts} vertices${ts ? ' · ' + ts + 's' : ''}</div>` +
-        `<a class="exp-link" onclick="window._exp('geojson','${encodeURIComponent(name)}')">GeoJSON</a>` +
-        `<a class="exp-link" onclick="window._exp('kml','${encodeURIComponent(name)}')">KML</a>` +
-        `<a class="exp-link" onclick="window._exp('geotiff','${encodeURIComponent(name)}')">GeoTIFF</a>`
+        `<div class="pop-title">${safeName}</div>` +
+        `<div class="pop-meta">${escapeHtml(pts)} vertices${ts ? ' · ' + safeTs + 's' : ''}</div>` +
+        `<a class="exp-link" onclick="window._exp('geojson','${encName}')">GeoJSON</a>` +
+        `<a class="exp-link" onclick="window._exp('kml','${encName}')">KML</a>` +
+        `<a class="exp-link" onclick="window._exp('geotiff','${encName}')">GeoTIFF</a>`
       );
       boundaryLayers[name] = layer;
       window.fitAllBoundaries();
@@ -379,7 +441,7 @@
     window.addRoutePolyline = function (coords, label, color) {
       if (!map || !coords || !coords.length) return;
       const pl = L.polyline(coords, { color: color || "#0EA5E9", weight: 4, opacity: 0.9 }).addTo(map);
-      if (label) pl.bindPopup(`<div class="pop-title">${label}</div>`);
+      if (label) pl.bindPopup(`<div class="pop-title">${escapeHtml(label)}</div>`);
       routeLayers.push(pl);
     };
 
@@ -388,7 +450,7 @@
       const m = L.circleMarker([lat, lng], {
         radius: 6, color: "#FFFFFF", weight: 1.5, fillColor: color || "#0EA5E9", fillOpacity: 0.95
       }).addTo(map);
-      if (label) m.bindPopup(`<div class="pop-title">${label}</div><div class="pop-meta">${lat.toFixed(5)}, ${lng.toFixed(5)}</div>`);
+      if (label) m.bindPopup(`<div class="pop-title">${escapeHtml(label)}</div><div class="pop-meta">${lat.toFixed(5)}, ${lng.toFixed(5)}</div>`);
       markerLayers.push(m);
     };
 

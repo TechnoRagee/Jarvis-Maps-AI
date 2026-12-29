@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from ui.theme import ACCENT_CYAN_LIGHT, AREA_TYPES, DANGER, SUCCESS, WARNING
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.multi_select import MultiSelectDropdown
 from ui.widgets.toast import show_toast
@@ -224,7 +225,7 @@ class AreaExplorerTab(QWidget):
         # ── Left Control Rail ────────────────────────────────────────────────
         left_scroll = QScrollArea(splitter)
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(330)
+        left_scroll.setMinimumWidth(270)
         left_scroll.setMaximumWidth(410)
 
         left_container = QWidget(left_scroll)
@@ -523,9 +524,11 @@ class AreaExplorerTab(QWidget):
         self._btn_resume.setDisabled(True)
         self._btn_resume.clicked.connect(self._start_enrichment)
 
+        self._eta_badge = EtaBadge(bar)
         bar_lay.addWidget(self._btn_search)
         bar_lay.addWidget(self._btn_stop)
         bar_lay.addWidget(self._btn_resume)
+        bar_lay.addWidget(self._eta_badge)
         bar_lay.addStretch(1)
 
         self._btn_tracer = QPushButton("📥  Send to Tracer", bar)
@@ -741,6 +744,7 @@ class AreaExplorerTab(QWidget):
         self._progress.setRange(0, 0)
         self._progress.show()
         self._log_drawer.append_log(f"Starting search in {full_loc} ({len(selected_types)} categories)...", "info")
+        self._eta_badge.start(0, "Searching")
         self.status_changed.emit(f"Searching areas in {full_loc}...")
         self.busy_changed.emit(True, f"Searching {raw}...")
 
@@ -794,11 +798,14 @@ class AreaExplorerTab(QWidget):
         if not count:
             msg = "Search stopped — no areas collected" if stopped else "No areas found"
             self.status_changed.emit(msg)
+            self._eta_badge.finish("Stopped" if stopped else "Done")
         elif stopped:
             self.status_changed.emit(f"Search stopped — showing {count} areas")
+            self._eta_badge.finish("Stopped")
             self._refresh_resume_btn()
         else:
             self.status_changed.emit(f"Loaded {count} areas in {self._last_city}")
+            self._eta_badge.finish(f"{count} areas")
             self._start_enrichment()
 
     def _stop_all(self) -> None:
@@ -850,6 +857,7 @@ class AreaExplorerTab(QWidget):
         self._progress.setRange(0, max(1, bridge.total_rows))
         self._progress.setValue(0)
         self._progress.show()
+        self._eta_badge.start(bridge.total_rows, "Lookups")
         self.busy_changed.emit(True, f"Enriching 0/{bridge.total_rows}...")
         self._log_drawer.append_log(f"Started background lookups for {bridge.total_rows} row(s).", "info")
         bridge.start()
@@ -880,6 +888,7 @@ class AreaExplorerTab(QWidget):
         if gen != self._enrich_gen:
             return
         self._progress.setValue(done)
+        self._eta_badge.update_progress(done, total, "Lookups")
         self.busy_changed.emit(True, f"Enriching {done}/{total}...")
         self.status_changed.emit(f"Background lookups: {done}/{total} rows")
 
@@ -895,6 +904,7 @@ class AreaExplorerTab(QWidget):
         self._progress.hide()
         self._btn_stop.setDisabled(True)
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Stopped" if summary.get("stopped") else "Lookups done")
         self._refresh_resume_btn()
 
         msg = (

@@ -43,8 +43,9 @@ class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Jarvis Maps AI v{get_app_version()} — GIS Studio")
-        self.resize(1380, 860)
-        self.setMinimumSize(1024, 680)
+        self.setMinimumSize(960, 600)
+        self._fit_to_screen()
+        self._auto_collapsed_once = False
 
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -77,9 +78,34 @@ class MainWindow(QMainWindow):
         self._active_key = "boundary"
         self._switch_tab("boundary")
 
+    def _fit_to_screen(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1280, 720)
+            return
+        avail = screen.availableGeometry()
+        target_w = max(960, min(1440, int(avail.width() * 0.92)))
+        target_h = max(600, min(900, int(avail.height() * 0.92)))
+        self.resize(target_w, target_h)
+        x = avail.x() + (avail.width() - target_w) // 2
+        y = avail.y() + (avail.height() - target_h) // 2
+        self.move(x, y)
+
+    def _apply_responsive_sidebar(self, width: int) -> None:
+        if width < 1240 and self._sidebar.is_expanded and not self._auto_collapsed_once:
+            self._auto_collapsed_once = True
+            self._sidebar.toggle()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         enable_windows_dark_titlebar(self)
+        self._apply_responsive_sidebar(self.width())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_sidebar(event.size().width())
 
     def _is_headless(self) -> bool:
         return self._header.is_headless()

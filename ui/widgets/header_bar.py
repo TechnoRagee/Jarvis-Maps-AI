@@ -147,6 +147,8 @@ class HeaderBar(QFrame):
                         f"{_fmt_duration(elapsed)} / ~{_fmt_duration(est_total)} total",
                         f"~{_fmt_duration(eta)} left",
                     ]
+                elif done == 0 and total > 0:
+                    parts = [base.rstrip("."), _fmt_duration(elapsed), "Calculating ETA…"]
         self._busy_label.setText(" • ".join(parts))
 
     def set_busy(self, busy: bool, text: str = "Working...") -> None:

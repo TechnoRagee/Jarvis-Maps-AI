@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from ui.theme import DANGER, SUCCESS
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.toast import show_toast
 from ui.workers import CoordinatesWorker
@@ -116,7 +117,7 @@ class CoordinatesTab(QWidget):
 
         # Left input card
         left = QWidget(splitter)
-        left.setMinimumWidth(330)
+        left.setMinimumWidth(270)
         left.setMaximumWidth(420)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 8, 0)
@@ -231,8 +232,10 @@ class CoordinatesTab(QWidget):
         self._btn_export.setDisabled(True)
         self._btn_export.clicked.connect(self._export_excel)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_start)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addStretch(1)
         b_lay.addWidget(self._btn_export)
         outer.addWidget(bar)
@@ -285,6 +288,7 @@ class CoordinatesTab(QWidget):
         self._progress.setValue(0)
         self._progress.show()
         self._running = True
+        self._eta_badge.start(len(queries), "Geocoding")
         self.busy_changed.emit(True, f"Geocoding 0/{len(queries)}...")
         self.status_changed.emit(f"Extracting coordinates for {len(queries)} location(s)...")
 
@@ -310,6 +314,7 @@ class CoordinatesTab(QWidget):
 
     def _on_progress(self, done: int, total: int) -> None:
         self._progress.setValue(done)
+        self._eta_badge.update_progress(done, total, "Geocoding")
         self.busy_changed.emit(True, f"Geocoding {done}/{total}...")
 
     def _on_finished(self, results: list[dict[str, Any]], stopped: bool) -> None:
@@ -319,6 +324,7 @@ class CoordinatesTab(QWidget):
         self._btn_stop.setDisabled(True)
         self._btn_export.setEnabled(any(r.get("status") == "Success" for r in results))
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Stopped" if stopped else "Done")
         ok = sum(1 for r in results if r.get("status") == "Success")
         msg = f"{'Stopped' if stopped else 'Finished'}: {ok}/{len(results)} coordinates found"
         self.status_changed.emit(msg)

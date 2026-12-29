@@ -459,8 +459,10 @@ class AreaBoundaryValidator:
                         except Exception:
                             raise l_err
                 page = browser.new_page(viewport={"width": 1280, "height": 720})
-                page.set_default_timeout(10000)
+                page.set_default_timeout(15000)
                 first_nav = True
+                prev_crop_thumb = None
+                prev_red_sig = None
 
                 while not self._stop_event.is_set():
                     try:
@@ -473,7 +475,7 @@ class AreaBoundaryValidator:
                     url = "https://www.google.com/maps/place/" + urllib.parse.quote_plus(query)
 
                     try:
-                        page.goto(url, wait_until="commit", timeout=10000)
+                        page.goto(url, wait_until="domcontentloaded", timeout=15000)
                     except Exception:
                         pass
 
@@ -486,49 +488,88 @@ class AreaBoundaryValidator:
                         except Exception:
                             pass
 
-                    # Allow brief time for Google Maps canvas & overview card to settle
-                    time.sleep(1.3)
-
-                    # 1. Check DOM overview indicators (Locality / Sublocality heading)
-                    has_locality_dom = False
+                    # Poll until Google Maps finishes loading the new place & canvas refreshes.
+                    # Prevents both stale-frame false positives (same red outline reused from prior
+                    # query) and premature false negatives when outlines take >1.3s to draw.
                     dom_title = ""
-                    try:
-                        dom_info = page.evaluate("""() => {
-                            const title = document.querySelector('h1')?.innerText?.trim() || '';
-                            const subtitle = document.querySelector('h2')?.innerText?.trim() || '';
-                            const hasQuickFacts = Array.from(document.querySelectorAll('button, span')).some(el => {
-                                const t = el.innerText || '';
-                                return t.includes('Quick facts') || t.includes('Hotels') || t.includes('Overview');
-                            });
-                            return { title, subtitle, hasQuickFacts };
-                        }""")
-                        dom_title = dom_info.get("title", "")
-                        if dom_title and (dom_info.get("subtitle") or dom_info.get("hasQuickFacts")):
-                            has_locality_dom = True
-                    except Exception:
-                        pass
-
-                    # 2. Check Red Outline on Google Maps canvas
                     has_red_outline = False
                     red_metrics = {}
                     ss_path = None
-                    try:
-                        ss_bytes = page.screenshot()
-                        img = cv2.imdecode(np.frombuffer(ss_bytes, np.uint8), cv2.IMREAD_COLOR)
-                        # Crop map canvas (excluding side panel 0-420px and top search bar 0-80px)
-                        map_crop = img[80:, 420:]
-                        red_metrics = _red_render_metrics(map_crop)
-                        red_px = red_metrics.get("map_red_pixels", 0)
-                        h_span = red_metrics.get("horizontal_span_px", 0)
-                        v_span = red_metrics.get("vertical_span_px", 0)
-                        # Red outline spans broadly across the map canvas
-                        if red_px > 120 and h_span > 200 and v_span > 150:
-                            has_red_outline = True
-                    except Exception:
-                        pass
+                    curr_crop_thumb = None
+                    curr_red_sig = None
+                    is_stale_frame = False
+                    deadline = time.time() + 6.5
 
-                    # Boundary confirmed only when a red perimeter outline is rendered on the map canvas
-                    has_bnd = bool(has_red_outline)
+                    while time.time() < deadline and not self._stop_event.is_set():
+                        time.sleep(0.5)
+
+                        live_url_now = ""
+                        try:
+                            live_url_now = page.url or ""
+                        except Exception:
+                            pass
+
+                        # Check DOM title for current place
+                        try:
+                            dom_title = page.evaluate(
+                                "() => document.querySelector('h1')?.innerText?.trim() || ''"
+                            ) or ""
+                        except Exception:
+                            dom_title = ""
+
+                        # Wait briefly until URL resolves coordinates or h1 populates
+                        has_coords_in_url = bool(re.search(r"/@-?\d+\.\d+,-?\d+\.\d+", live_url_now))
+                        if not has_coords_in_url and not dom_title and time.time() < (deadline - 2.0):
+                            continue
+
+                        try:
+                            ss_bytes = page.screenshot()
+                            img = cv2.imdecode(np.frombuffer(ss_bytes, np.uint8), cv2.IMREAD_COLOR)
+                            if img is None or img.size == 0:
+                                continue
+                            # Crop map canvas (excluding side panel 0-420px and top search bar 0-80px)
+                            map_crop = img[80:, 420:]
+                            if map_crop.size == 0:
+                                continue
+
+                            # Small grayscale thumbnail to detect unchanged/stale canvas frames
+                            gray = cv2.cvtColor(map_crop, cv2.COLOR_BGR2GRAY)
+                            curr_crop_thumb = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
+
+                            if prev_crop_thumb is not None:
+                                diff = float(np.mean(np.abs(
+                                    curr_crop_thumb.astype(np.float32) - prev_crop_thumb.astype(np.float32)
+                                )))
+                                if diff < 1.5:
+                                    is_stale_frame = True
+                                    continue
+                                is_stale_frame = False
+
+                            red_metrics = _red_render_metrics(map_crop)
+                            red_px = int(red_metrics.get("map_red_pixels", 0) or 0)
+                            h_span = int(red_metrics.get("horizontal_span_px", 0) or 0)
+                            v_span = int(red_metrics.get("vertical_span_px", 0) or 0)
+                            curr_red_sig = (red_px, h_span, v_span)
+
+                            # Guard against identical red outline bleeding over from prior query
+                            if (
+                                red_px > 120
+                                and h_span > 200
+                                and v_span > 150
+                                and curr_red_sig != prev_red_sig
+                            ):
+                                has_red_outline = True
+                                break
+                        except Exception:
+                            continue
+
+                    if curr_crop_thumb is not None and not is_stale_frame:
+                        prev_crop_thumb = curr_crop_thumb
+                    if curr_red_sig is not None and not is_stale_frame:
+                        prev_red_sig = curr_red_sig
+
+                    # Boundary confirmed only when a fresh red perimeter outline is rendered
+                    has_bnd = bool(has_red_outline and not is_stale_frame)
                     elapsed = time.time() - t_start
 
                     # Extract coordinates and zoom from URL
@@ -546,17 +587,25 @@ class AreaBoundaryValidator:
                         except Exception:
                             pass
 
-                    # Estimated boundary points count from red outline span or pixels
+                    # Estimated boundary points count from red outline pixels (fast mode preview only)
                     pts_count = 0
                     if has_bnd:
                         pts_count = int(red_metrics.get("map_red_pixels", 150)) // 2 or 120
+
+                    source_label = (
+                        "Google Maps (Visual Outline Confirmed)"
+                        if has_bnd
+                        else ("Google Maps (Stale Frame Skipped)" if is_stale_frame else "Google Maps (No Outline)")
+                    )
 
                     b_info = {
                         "query": query,
                         "display_name": dom_title or item.get("name") or query,
                         "status": "Success" if has_bnd else "Failed",
-                        "error": "" if has_bnd else "No boundary detected in Google Maps",
-                        "source": "Google Maps (Visual Outline Confirmed)" if has_red_outline else "Google Maps (Locality Overview)",
+                        "error": "" if has_bnd else (
+                            "Map frame did not refresh from previous area" if is_stale_frame else "No boundary detected in Google Maps"
+                        ),
+                        "source": source_label,
                         "polygon_points": pts_count if has_bnd else 0,
                         "center_lat": c_lat,
                         "center_lng": c_lng,

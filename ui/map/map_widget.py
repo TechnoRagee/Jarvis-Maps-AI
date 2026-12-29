@@ -160,6 +160,14 @@ class MapCanvasWidget(QWidget):
     def add_queued_name(self, name: str) -> None:
         self._run_js(f"window.addQueuedName({json.dumps(name)});")
 
+    def add_queued_names_bulk(self, names: list[str]) -> None:
+        if names:
+            self._run_js(f"window.addQueuedNamesBulk({json.dumps(list(names))});")
+
+    def set_all_statuses(self, names: list[str], status: str) -> None:
+        if names:
+            self._run_js(f"window.setAllStatuses({json.dumps(list(names))}, {json.dumps(status)});")
+
     def update_area_status(self, name: str, status: str, meta: dict[str, Any] | None = None) -> None:
         self._run_js(
             f"window.updateAreaStatus({json.dumps(name)}, {json.dumps(status)}, {json.dumps(meta or {})});"

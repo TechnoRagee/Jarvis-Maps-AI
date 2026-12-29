@@ -143,7 +143,8 @@ AMENITY_CATEGORIES = {
     ],
     "💼 Professional & Corporate": [
         "lawyer", "accountant", "travel_agency",
-        "real_estate_agency", "courier", "warehouse", "logistics",
+        "real_estate_agency", "courier", "dtdc_courier", "st_courier",
+        "blue_dart_courier", "professional_courier", "warehouse", "logistics",
         "coworking_space", "it_company", "software_company", "ca_firm",
         "law_firm", "printing_press", "advertising_agency", "cold_storage",
         "security_services_agency",
@@ -2510,6 +2511,11 @@ CATEGORY_SYNONYMS = {
     "fire_station": ("fire station", "fire department"),
     "post_office": ("post office", "speed post", "india post", "postal service", "courier"),
     "speed_post": ("speed post", "post office", "india post", "postal service", "courier"),
+    "courier": ("courier", "courier service", "delivery service", "shipping", "logistics", "parcel", "express"),
+    "dtdc_courier": ("dtdc", "courier", "courier service", "delivery service", "shipping", "logistics", "parcel", "express"),
+    "st_courier": ("st courier", "s.t. courier", "courier", "courier service", "delivery service", "shipping", "logistics", "parcel", "express"),
+    "blue_dart_courier": ("blue dart", "bluedart", "courier", "courier service", "delivery service", "shipping", "logistics", "parcel", "express"),
+    "professional_courier": ("professional courier", "the professional couriers", "professional couriers", "tpc", "courier", "courier service", "delivery service", "shipping", "logistics", "parcel", "express"),
     "cinema": (
         "cinema", "movie theater", "movie theatre", "multiplex",
         "film", "theater", "theatre",
@@ -3443,6 +3449,30 @@ def _overpass_search(amenity: str, area: str,
         extra_clauses = """
   node["amenity"="post_office"](area.searchArea);
   way["amenity"="post_office"](area.searchArea);
+"""
+    elif amenity == "dtdc_courier":
+        extra_clauses = """
+  node["name"~"DTDC",i](area.searchArea);
+  way["name"~"DTDC",i](area.searchArea);
+  node["brand"~"DTDC",i](area.searchArea);
+  way["brand"~"DTDC",i](area.searchArea);
+"""
+    elif amenity == "st_courier":
+        extra_clauses = """
+  node["name"~"ST Courier|S\\.T\\. Courier",i](area.searchArea);
+  way["name"~"ST Courier|S\\.T\\. Courier",i](area.searchArea);
+"""
+    elif amenity == "blue_dart_courier":
+        extra_clauses = """
+  node["name"~"Blue ?Dart",i](area.searchArea);
+  way["name"~"Blue ?Dart",i](area.searchArea);
+  node["brand"~"Blue ?Dart",i](area.searchArea);
+  way["brand"~"Blue ?Dart",i](area.searchArea);
+"""
+    elif amenity == "professional_courier":
+        extra_clauses = """
+  node["name"~"Professional Courier",i](area.searchArea);
+  way["name"~"Professional Courier",i](area.searchArea);
 """
 
     if area_id:

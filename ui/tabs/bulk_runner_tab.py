@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from ui.theme import ACCENT_CYAN_LIGHT, DANGER, SUCCESS, WARNING
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.path_picker import PathDisplayEdit
 from ui.widgets.toast import show_toast
@@ -136,7 +137,7 @@ class BulkRunnerTab(QWidget):
 
         # Left control rail
         left = QWidget(splitter)
-        left.setMinimumWidth(330)
+        left.setMinimumWidth(270)
         left.setMaximumWidth(400)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 8, 0)
@@ -255,8 +256,10 @@ class BulkRunnerTab(QWidget):
         btn_open = QPushButton("📁  Open Output Folder", bar)
         btn_open.clicked.connect(self._open_output)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_start)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addStretch(1)
         b_lay.addWidget(btn_open)
         outer.addWidget(bar)
@@ -316,7 +319,8 @@ class BulkRunnerTab(QWidget):
         self._progress.setRange(0, len(self._jobs))
         self._progress.setValue(0)
         self._progress.show()
-        self.busy_changed.emit(True, f"Running {len(self._jobs)} bulk job(s)...")
+        self._eta_badge.start(len(self._jobs), "Jobs")
+        self.busy_changed.emit(True, f"Bulk: 0/{len(self._jobs)}...")
 
         self._runner = BulkRunner(
             jobs=list(self._jobs),
@@ -388,14 +392,15 @@ class BulkRunnerTab(QWidget):
         self._kpi_done.set_value(done)
         total_found = sum(int(r.get("found") or r.get("collected") or 0) for r in self._model.rows())
         self._kpi_found.set_value(total_found)
-        eta_txt = BulkRunner.format_time(eta) if eta else ""
-        self.busy_changed.emit(True, f"Bulk: {done}/{total} ({eta_txt})" if eta_txt else f"Bulk: {done}/{total} jobs")
+        self._eta_badge.update_progress(done, total, "Jobs")
+        self.busy_changed.emit(True, f"Bulk: {done}/{total}...")
 
     def _on_done(self, results: list[Any]) -> None:
         self._progress.hide()
         self._btn_start.setDisabled(False)
         self._btn_stop.setDisabled(True)
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Done")
         total_found = max(
             len(results or []),
             sum(int(r.get("found") or r.get("collected") or 0) for r in self._model.rows()),

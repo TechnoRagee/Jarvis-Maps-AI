@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from ui.theme import ACCENT_CYAN_LIGHT, SUCCESS, TEXT_MUTED, svg_icon
 from ui.widgets.card import GlassCard, KpiPill
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.log_drawer import LogDrawer
 from ui.widgets.multi_select import MultiSelectDropdown
 from ui.widgets.toast import show_toast
@@ -138,7 +139,7 @@ class AmenityFinderTab(QWidget):
         # Left control rail
         left_scroll = QScrollArea(splitter)
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(330)
+        left_scroll.setMinimumWidth(270)
         left_scroll.setMaximumWidth(410)
 
         left_box = QWidget(left_scroll)
@@ -290,8 +291,10 @@ class AmenityFinderTab(QWidget):
         self._btn_kml.setDisabled(True)
         self._btn_kml.clicked.connect(self._export_kml)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_search)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addStretch(1)
         b_lay.addWidget(self._btn_excel)
         b_lay.addWidget(self._btn_kml)
@@ -333,7 +336,8 @@ class AmenityFinderTab(QWidget):
         self._progress.setRange(0, len(amenities))
         self._progress.setValue(0)
         self._progress.show()
-        self.busy_changed.emit(True, f"Searching {len(amenities)} amenity type(s)...")
+        self._eta_badge.start(len(amenities), "Amenities")
+        self.busy_changed.emit(True, f"Searching 0/{len(amenities)}...")
         self.status_changed.emit(f"Searching amenities in {area}...")
 
         self._thread = QThread(self)
@@ -348,7 +352,11 @@ class AmenityFinderTab(QWidget):
         self._thread.started.connect(self._worker.run)
         self._worker.log_message.connect(self.log_message.emit)
         self._worker.progress.connect(
-            lambda d, t: (self._progress.setValue(d), self.busy_changed.emit(True, f"Searching {d}/{t}..."))
+            lambda d, t: (
+                self._progress.setValue(d),
+                self._eta_badge.update_progress(d, t, "Amenities"),
+                self.busy_changed.emit(True, f"Searching {d}/{t}..."),
+            )
         )
         self._worker.results_ready.connect(self._on_results)
         self._worker.finished.connect(self._on_finished)
@@ -382,6 +390,7 @@ class AmenityFinderTab(QWidget):
         self._btn_search.setDisabled(False)
         self._btn_stop.setDisabled(True)
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Stopped" if stopped else "Done")
         msg = f"{'Stopped' if stopped else 'Finished'}: {count} amenities found"
         self.status_changed.emit(msg)
         show_toast(self.window(), msg, "warning" if stopped else "success")

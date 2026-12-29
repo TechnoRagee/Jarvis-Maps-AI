@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 
 from ui.map.map_widget import MapCanvasWidget
 from ui.theme import DANGER, SUCCESS, TEXT_MUTED, svg_icon
+from ui.widgets.boundary_tools_drawer import BoundaryToolsDrawer
+from ui.widgets.eta_badge import EtaBadge
 from ui.widgets.path_picker import PathDisplayEdit
 from ui.widgets.toast import show_toast
 from ui.workers import BoundaryTraceWorker
@@ -49,7 +51,11 @@ class BoundaryTracerTab(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Edge-to-edge interactive map canvas
+        # Main row: edge-to-edge map canvas + collapsible Sync/GeoTIFF drawer
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
+
         self.map = MapCanvasWidget(show_queue=True, show_results=True, parent=self)
         self.map.bridge.area_added.connect(self._on_js_area_added)
         self.map.bridge.area_removed.connect(self._on_js_area_removed)
@@ -58,7 +64,17 @@ class BoundaryTracerTab(QWidget):
         self.map.bridge.load_file_requested.connect(self._load_file)
         self.map.bridge.queue_cleared.connect(self._on_js_cleared)
         self.map.bridge.export_requested.connect(self._on_export_requested)
-        outer.addWidget(self.map, 1)
+        body_row.addWidget(self.map, 1)
+
+        self.tools_drawer = BoundaryToolsDrawer(
+            get_output_dir=lambda: self._out_picker.path() or os.path.abspath("boundaries"),
+            parent=self,
+        )
+        self.tools_drawer.log_message.connect(self.log_message.emit)
+        self.tools_drawer.busy_changed.connect(self.busy_changed.emit)
+        self.tools_drawer.hide()
+        body_row.addWidget(self.tools_drawer)
+        outer.addLayout(body_row, 1)
 
         # Compact contextual footer bar
         bar = QFrame(self)
@@ -86,17 +102,30 @@ class BoundaryTracerTab(QWidget):
             parent=bar,
         )
 
+        self._btn_tools = QPushButton("  Sync / GeoTIFF Tools", bar)
+        self._btn_tools.setIcon(svg_icon("layers", TEXT_MUTED, 13))
+        self._btn_tools.setCheckable(True)
+        self._btn_tools.setCursor(Qt.PointingHandCursor)
+        self._btn_tools.setToolTip("Open Sync Boundaries and Merge GeoTIFF Satellite Maps tools")
+        self._btn_tools.toggled.connect(self._toggle_tools_drawer)
+
         btn_open_dir = QPushButton("  Open Output Folder", bar)
         btn_open_dir.setIcon(svg_icon("folder", TEXT_MUTED, 13))
         btn_open_dir.setCursor(Qt.PointingHandCursor)
         btn_open_dir.clicked.connect(self._open_output_dir)
 
+        self._eta_badge = EtaBadge(bar)
         b_lay.addWidget(self._btn_trace)
         b_lay.addWidget(self._btn_stop)
+        b_lay.addWidget(self._eta_badge)
         b_lay.addSpacing(8)
         b_lay.addWidget(self._out_picker, 1)
+        b_lay.addWidget(self._btn_tools)
         b_lay.addWidget(btn_open_dir)
         outer.addWidget(bar)
+
+    def _toggle_tools_drawer(self, checked: bool) -> None:
+        self.tools_drawer.setVisible(checked)
 
     def current_kpis(self) -> list[tuple[str, str, str]]:
         traced = len(self._results_by_name)
@@ -113,22 +142,19 @@ class BoundaryTracerTab(QWidget):
 
     def add_queries(self, queries: list[str]) -> int:
         existing = {q.casefold() for q in self._queries}
-        added = 0
+        new_items: list[str] = []
         for q in queries:
             clean = str(q or "").strip()
             if clean and clean.casefold() not in existing:
                 existing.add(clean.casefold())
                 self._queries.append(clean)
-                self.map.add_queued_name(clean)
-                added += 1
-        if added:
-            self.log_message.emit(f"Imported {added} area(s) into Boundary Tracer queue.", "info")
-        return added
+                new_items.append(clean)
+        if new_items:
+            self.map.add_queued_names_bulk(new_items)
+            self.log_message.emit(f"Imported {len(new_items)} area(s) into Boundary Tracer queue.", "info")
+        return len(new_items)
 
     def _queries_list(self) -> list[str]:
-        return list(self._queries)
-
-    def _queries_method_compat(self) -> list[str]:
         return list(self._queries)
 
     _queries_fn = _queries_list
@@ -188,8 +214,8 @@ class BoundaryTracerTab(QWidget):
         self._btn_trace.setDisabled(True)
         self._btn_stop.setDisabled(False)
         self.map.set_running_state(True)
-        for q in queries:
-            self.map.update_area_status(q, "running")
+        self.map.set_all_statuses(queries, "running")
+        self._eta_badge.start(len(queries), "Tracing")
         self.busy_changed.emit(True, f"Tracing 0/{len(queries)}...")
         self.status_changed.emit(f"Tracing {len(queries)} boundary/boundaries...")
 
@@ -199,7 +225,9 @@ class BoundaryTracerTab(QWidget):
         self._thread.started.connect(self._worker.run)
         self._worker.log_message.connect(self.log_message.emit)
         self._worker.row_ready.connect(self._on_row)
-        self._worker.progress.connect(lambda d, t: self.busy_changed.emit(True, f"Tracing {d}/{t}..."))
+        self._worker.progress.connect(
+            lambda d, t: (self._eta_badge.update_progress(d, t, "Tracing"), self.busy_changed.emit(True, f"Tracing {d}/{t}..."))
+        )
         self._worker.finished.connect(self._on_finished)
         self._worker.finished.connect(self._thread.quit)
         self._thread.start()
@@ -241,6 +269,7 @@ class BoundaryTracerTab(QWidget):
         self._btn_stop.setDisabled(True)
         self.map.set_running_state(False)
         self.busy_changed.emit(False, "")
+        self._eta_badge.finish("Stopped" if stopped else "Done")
         ok = sum(1 for r in results if r.get("status") == "Success")
         msg = f"{'Stopped' if stopped else 'Finished'}: {ok}/{len(results)} boundaries traced"
         self.status_changed.emit(msg)

@@ -35,7 +35,8 @@ class StartupLockDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Jarvis Maps AI v{get_app_version()} — License Verification")
-        self.setFixedSize(460, 390)
+        self.setMinimumSize(420, 360)
+        self.resize(460, 390)
         self.setModal(True)
 
         self.authenticated = False
